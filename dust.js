@@ -95,9 +95,20 @@ export function buildDustTable(path, inland, count, seed = 2) {
     .filter((e) => e.b < end && e.b > DUST_T0 - 4 && e.mass > 0.004);
   let W = 0;
   for (const e of ev) {
-    e.mass *= dry(e.s);
+    // Reuse wet gusts for spray within the same particle budget. A denser
+    // stream of short ballistic arcs replaces airborne sand at the waterline.
+    const dryness = dry(e.s);
+    e.spray = dryness < 0.5;
+    if (e.spray) {
+      e.mass = (1 - dryness) * KIND_SPACING[e.kind] * (e.kind === 0 ? 0.025 : 0.10);
+      e.V0 = 4.5 + e.tint * 3;
+      e.R0 = 0.06;
+    } else {
+      e.mass *= dryness;
+    }
     const d = Math.hypot(e.f.P[0] - HERO_C[0], e.f.P[2] - HERO_C[1]) / 17;
     e.w = Math.pow(e.mass, 0.95) * (1 / (1 + d * d * 2.2) + 0.035);
+    if (e.spray) e.w *= 18;
     W += e.w;
   }
   const M = ev.length, events = new Float32Array(M * 16), ids = new Uint32Array(count);
@@ -110,7 +121,7 @@ export function buildDustTable(path, inland, count, seed = 2) {
     events.set([
       e.b, o[0] + S[0] * e.side * 1.2, e.f.ground + 0.05, o[2] + S[2] * e.side * 1.2,
       e.n[0], e.n[1], e.n[2], e.V0,
-      e.R0, n ? e.mass / n : 0, e.kind, e.tint,
+      e.R0, n ? e.mass / n : 0, e.spray ? 3 : e.kind, e.tint,
       e.f.T[0], e.f.T[2], KIND_SPACING[e.kind], (birth(e.s + 0.2) - birth(e.s - 0.2)) / 0.4,
     ], i * 16);
   });

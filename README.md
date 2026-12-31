@@ -1,6 +1,6 @@
 # Arrow over Black Sand
 
-A glowing arrow crosses a volcanic beach, banking through a million grains of dust. Two small neural networks control the wake and how sunlight scatters through it. The scene runs entirely in WebGPU.
+A glowing arrow crosses a volcanic beach, banking through a million grains of dust. Two small neural networks control the wake and how sunlight scatters through it. The scene runs entirely in WebGPU. Playback starts on the turn. The full 19-second loop follows the arrow from the dunes across the wet shoreline and out to sea.
 
 A remake of [Arrow over Black Sand](https://github.com/arsrelate/arrow-over-black-sand) by **Relate Studio**, with art direction by [@artemhertz](https://x.com/artemhertz). The original scene, camera, procedural landscape and simulation data are used under the [MIT license](LICENSE).
 
@@ -27,6 +27,12 @@ The original [air cache](https://github.com/arsrelate/arrow-over-black-sand/blob
 **Light.** An 8 → 32 → 1 network estimates local scattering in each moving gust. The 368-byte buffer includes 32 bytes of scale, bias and padding, 320 INT8 lighting coefficients and a 16-byte vortex head unused here. The packed shader scored **40.473 dB PSNR** (peak 2, MSE 0.00035873) on 2,048 held-out scalar targets traced with 512 paths each. This measures the field before display grading. It does not measure the full rendered image.
 
 The renderer approximates each gust using its launch, wind and optical depth. It casts **zero runtime shadow rays**. Layered dust maps still handle extinction, and the ripples use surface normals and baked terrain visibility.
+
+## Water and wet sand
+
+A mirrored camera draws the distant coast and the glowing arrow into separate half-resolution HDR textures. The first holds the headlands and sea stacks. The second reuses the chevron, ribbon and thread geometry and samples one in eight live particles for the reflected plume. Near the waterline, the same particle budget produces spray.
+
+The surface shader combines those textures with the dusk sky. Wave slopes and the wingtip wake bend the reflections. The returning wash leaves a smoother film over the sand, and the reflection fades at the dry edge.
 
 ## Reproduce the checks
 

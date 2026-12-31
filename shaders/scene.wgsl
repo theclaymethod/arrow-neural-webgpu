@@ -28,54 +28,153 @@ fn skyAt(d: vec3<f32>) -> vec3<f32> {
   return c;
 }
 
-// ---------- shore: three overlapping surges, quick up the sand and slow back ----------
-// x = water's edge in metres inland, y = upper limit of wet sand
-fn swash(along: f32, w: f32) -> vec2<f32> {
-  var edge = -0.6;
-  for (var k = 0; k < 3; k++) {
-    let u = fract(w / 6.8 + 0.37 * f32(k) + 0.45 * gn(vec2<f32>(along / 27.0, f32(k) * 7.3), 880));
-    let run = select(1.0 - ss(0.26, 1.0, u), ss(0.0, 0.26, u), u < 0.26);
-    edge = max(edge, -0.6 + run * (3.2 + 2.4 * h1(vec3<i32>(i32(floor(w / 6.8 + 0.37 * f32(k))), k, 881)))
-                     * (0.75 + 0.5 * gn(vec2<f32>(along / 11.0, f32(k) * 3.1 + w * 0.05), 882)));
+@group(1) @binding(0) var coastMirror: texture_2d<f32>;
+@group(1) @binding(1) var glowMirror: texture_2d<f32>;
+@group(1) @binding(2) var<storage, read> wash: array<vec2f>;
+
+fn swash(along: f32) -> vec2f {
+  let f = clamp((along + 1010.0) / 2.4, 0.0, 510.999);
+  let i = u32(f);
+  return mix(wash[i], wash[i + 1u], fract(f));
+}
+
+fn mirrorUV(q: vec4f) -> vec2f {
+  return vec2f(0.5) + q.xy * vec2f(0.5, -0.5) / max(q.w, 0.01);
+}
+
+// Five taps across the reflected footprint. Long vertical strokes on the
+// distant water, a small soft ellipse in the thin film under the arrow.
+fn filteredMirror(tex: texture_2d<f32>, uv: vec2f, radius: vec2f) -> vec4f {
+  let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+  if (edge >= 0.5) { return vec4f(0.0); }
+  let a = radius * vec2f(0.37, 0.93);
+  let b = radius * vec2f(-0.93, 0.37);
+  let sides = textureSampleLevel(tex, samp, uv + a, 0.0) + textureSampleLevel(tex, samp, uv - a, 0.0)
+            + textureSampleLevel(tex, samp, uv + b, 0.0) + textureSampleLevel(tex, samp, uv - b, 0.0);
+  return (textureSampleLevel(tex, samp, uv, 0.0) * 0.32 + sides * 0.17) * ss(0.5, 0.46, edge);
+}
+
+// The subpixel ends of the ribbon lose energy in a half-resolution
+// mirror. Relate's area lights give a lower bound for the filtered glow.
+fn ribbonLight(p: vec3f, R: vec3f, rough: f32) -> vec3f {
+  var glow = 0.0;
+  for (var i = 2; i < 6; i++) {
+    let a = U.segA[i].xyz - p;
+    let d = U.segB[i].xyz - U.segA[i].xyz;
+    let b = dot(R, d);
+    let u = clamp((b * dot(R, a) - dot(d, a)) / max(dot(d, d) - b * b, 0.001), 0.0, 1.0);
+    let q = a + d * u;
+    let t = dot(q, R);
+    if (t > 0.0) {
+      let off = length(q - R * t);
+      let w = rough * t + 0.015;
+      let fall = exp(-distance(p + q, U.tip.xyz) / 17.0);
+      glow = max(glow, fall * ss(0.31 + w, max(0.31 - w, 0.0), off) * 0.31 / (0.31 + w * 0.75));
+    }
   }
-  return vec2<f32>(edge, 5.6 + 0.9 * gn(vec2<f32>(along / 13.0, 1.7), 883));
+  return LAMP * U.misc.x * glow * 4.6;
+}
+
+fn reflectedLight(p: vec3f, V: vec3f, N: vec3f, rough: f32, skyLift: f32) -> vec3f {
+  let R = reflect(-V, N);
+  let sky = skyAt(normalize(vec3f(R.x, abs(R.y) + skyLift, R.z)));
+  let dist = distance(p, U.camPos.xyz);
+  let pixel = vec2f(U.viewport.y / U.viewport.x, 1.0) * 0.4 / U.lens.y;
+  // Project back towards the distant horizon, keeping the silhouettes
+  // aligned with the foot of each stack as the camera rolls.
+  let horizon = vec3f(R.x, abs(R.y), R.z);
+  let coastUV = mirrorUV(U.mirrorVP * vec4f(p + horizon * 450.0, 1.0));
+  let coast = filteredMirror(coastMirror, coastUV, pixel * vec2f(0.12, 0.72) * rough);
+  var light = sky * (1.0 - coast.a) + coast.rgb;
+  let separation = distance(p, U.body.xyz);
+  if (separation < 75.0) {
+    // A wet beach slopes up from the ocean. Reproject from the actual
+    // surface height to the depth of the luminous geometry, not infinity.
+    let travel = max(dot(U.body.xyz - p, R), 0.0);
+    let uv = mirrorUV(U.mirrorVP * vec4f(p + R * travel, 1.0));
+    let blur = rough * max(travel, 0.35) / max(dist + travel, 0.5);
+    let glow = filteredMirror(glowMirror, uv, pixel * vec2f(0.70, 1.15) * blur);
+    light += max(glow.rgb, ribbonLight(p, R, rough)) * ss(75.0, 50.0, separation);
+  }
+  return light;
+}
+
+// Disturb only the strip of water already crossed by the lower wingtip.
+fn wake(p: vec2f) -> vec3f {
+  let uv = mapUv(p);
+  if (any(abs(uv - 0.5) > vec2f(0.49))) { return vec3f(0.0); }
+  let m = bilin(pmTex, uv);
+  let x = U.viewport.z - m.x - 1.25;
+  let y = abs(m.y);
+  if (x < 0.0 || x > 42.0 || y > 1.5 + 0.22 * x) { return vec3f(0.0); }
+  let arm = 0.26 + 0.17 * x;
+  let crest = exp(-sq((y - arm) / (0.10 + 0.045 * x)));
+  let turbulence = ss(0.0, 0.4, x) * exp(-x / 11.0) * ss(arm + 0.75, arm * 0.55, y);
+  let n = vec2f(gn(m.xy * 7.0 + x * 0.13, 914), gn(m.xy * 8.0 - x * 0.16, 915));
+  let foam = (0.35 + 0.25 * n.y) * (crest + exp(-sq(y / (0.2 + 0.045 * x))));
+  return vec3f(n * 0.22, foam) * turbulence;
 }
 
 fn foamLight(V: vec3<f32>) -> vec3<f32> {
   return vec3<f32>(0.90, 0.92, 0.93) * (irr(vec3<f32>(0.0, 1.0, 0.0)) * 0.86 + skyClear(normalize(vec3<f32>(-V.x, 0.35, -V.z))) * 0.56 + KEYC * KEY.y * 0.35);
 }
 
+// Use continuous coverage on both sides of the waterline.
+fn washFoam(p: vec2f, inland: f32, dist: f32) -> f32 {
+  let sw = swash(p.y);
+  let px = ss(30.0, 170.0, dist);
+  let behind = sw.x - inland;
+  let drift = vec2f(0.0, U.tip.w * 0.15);
+  let lace = gn(p / 1.3 + drift, 497) + 0.6 * gn(p / 0.41, 498) * ss(60.0, 15.0, dist);
+  let bubbles = ss(0.14, 0.58, lace + gn(p / 0.16 + drift, 499) * 0.6 * ss(40.0, 8.0, dist));
+  let edge = exp(-sq((behind - 0.1) / (0.27 + px))) * (0.36 + 0.64 * bubbles);
+  let carpet = ss(-0.3, 0.8, behind) * exp(-max(inland, 0.0) / 5.5) * bubbles * 0.68;
+  let old = exp(-sq((inland - sw.y + 0.5) / 0.16)) * ss(-0.1, 0.4, gn(p / 2.7, 493)) * 0.35 * (1.0 - px);
+  return max(max(edge, carpet), old);
+}
+
 fn seaAt(ro: vec3<f32>, rd: vec3<f32>, t: f32) -> vec3<f32> {
   let sp = ro + rd * t;
   let p = sp.xz;
   let d = -inlandAt(p);
+  // The ground pass covers the inland half of the sea plane.
+  if (d < -16.0 && t < 700.0) { return vec3f(0.01, 0.015, 0.02); }
   let w = U.tip.w;
   let foot = t * 2.0 * U.lens.y / U.viewport.y / max(-rd.y, 0.03);
   // swell rolling in parallel to the shore, steepening before it breaks
-  let warp = 1.6 * gn(p / 46.0, 861) + 0.5 * gn(p / 15.0, 862);
-  let ph = (d + 2.6 * w) / 15.0 + warp;
+  let warp = 0.19 * gn(p / 71.0, 861) + 0.065 * gn(p / 19.0, 862);
+  let ph = d / 26.0 + (w * 0.9 + 40.0) / 8.6 + warp;
   let f = fract(ph);
   let steep = ss(95.0, 20.0, d) * ss(-1.0, 6.0, d);
-  let swell = (ss(0.0, 0.5, f) - ss(0.5, 1.0, f)) * (0.06 + 0.30 * steep) * ss(7.0, 1.5, foot);
-  var slope = vec2<f32>(0.0);
+  let wave = (f - 0.5) * select(3.0, 7.6, f < 0.5);
+  let swell = -wave * exp(-wave * wave) * (0.07 + 0.34 * steep) * ss(10.0, 2.5, foot);
+  // Broad wind ripples survive the pixel footprint far out in the bay.
+  var slope = vec2f(gn(p / 31.0 + w * 0.04, 859), gn(p / 27.0 - w * 0.06, 860)) * 0.032;
   slope += vec2<f32>(gn(p / 6.3 + vec2<f32>(w * 0.30, 0.0), 863), gn(p / 6.3 - vec2<f32>(0.0, w * 0.30), 864)) * 0.040 * ss(12.0, 2.0, foot);
   slope += vec2<f32>(gn(p / 1.7 - vec2<f32>(w * 0.5, 0.0), 865), gn(p / 1.7 + vec2<f32>(0.0, w * 0.5), 866)) * 0.032 * ss(3.4, 0.6, foot);
   slope += vec2<f32>(gn(p / 0.45 + w * 0.7, 867), gn(p / 0.45 - w * 0.7, 868)) * 0.022 * ss(0.9, 0.15, foot);
-  let n = normalize(vec3<f32>(slope.x + swell * 0.5, 1.0, slope.y - swell));
-  var R = reflect(rd, n);
-  // seen at a grazing angle, a ruffled sea mirrors the sky well above the horizon, not the glow along it
-  R.y = abs(R.y) + mix(0.03, 0.22, ss(40.0, 400.0, t));
-  let F = 0.02 + 0.98 * pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.0);
-  var col = vec3<f32>(0.010, 0.019, 0.024) * (1.0 - F) + skyAt(normalize(R)) * vec3<f32>(0.80, 0.86, 0.92) * F;
+  let wk = wake(p);
+  slope = (slope + vec2f(0.5, -1.0) * swell) * mix(0.25, 1.0, ss(1.0, 20.0, d)) + wk.xy;
+  let thin = ss(8.0, 0.0, d);
+  let n = normalize(vec3f(slope.x, 1.0, slope.y));
+  let rough = ss(30.0, 1100.0, t);
+  let F = min(0.02 + 0.98 * pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.0), mix(mix(0.78, 0.50, rough), 1.0, thin));
+  let reflection = reflectedLight(sp, -rd, n, mix(0.022, 0.10, ss(10.0, 180.0, t)), mix(0.035 + 0.15 * rough, 0.015, thin));
+  let sky = mix(reflection, vec3f(dot(reflection, vec3f(0.2126, 0.7152, 0.0722))), 0.30);
+  var col = mix(vec3f(0.006, 0.010, 0.012), sky * vec3f(0.75, 0.785, 0.76), F);
+  col = mix(col, IRR_UP * vec3f(0.010, 0.013, 0.012) + reflection * F, thin);
   // broken water: a sharp front on the shoreward side of each crest, lace trailing behind it
   let id = floor(ph);
   let power = 0.35 + 0.65 * h1(vec3<i32>(i32(id), 3, 871));
   let lace = ss(-0.25, 0.45, gn(p / 1.9 + vec2<f32>(0.0, w * 0.2), 872) + 0.6 * gn(p / 0.62, 873) * ss(1.6, 0.4, foot));
-  let front = ss(0.0, 0.05, f) * exp(-f * 15.0 / (2.5 + 5.0 * power));
-  let zone = ss(78.0, 30.0, d) * ss(-0.5, 2.5, d) * ss(-0.5, 0.35, gn(vec2<f32>(p.y / 31.0 + id * 1.7, id), 874) + power - 0.5);
+  let front = ss(0.28, 0.43, f) * exp(-max(f - 0.48, 0.0) * 9.0 / (0.65 + power));
+  let breaks = ss(-0.5, 0.35, gn(vec2f(p.y / 31.0 + id * 1.7, id), 874) + power - 0.5);
+  let zone = ss(78.0, 30.0, d) * ss(-0.5, 2.5, d) * mix(0.32, 1.0, breaks);
   var foam = front * zone * (0.35 + 0.9 * lace) * 1.5;
   // the wash at the water's edge; flats behind the beach that lie below sea level stay a still film of water
-  foam += ss(9.0, 0.0, d) * ss(-2.5, -0.3, d) * (0.45 + 0.5 * lace) * ss(0.0, 0.6, gn(p / 5.0 + w * 0.1, 875) + 0.5);
+  foam = max(foam, wk.z);
+  foam += ss(25.0, 2.0, d) * (0.12 + 0.55 * lace) * ss(-0.2, 0.6, gn(p / 5.0 + w * 0.1, 875));
+  foam = mix(foam, max(wk.z, washFoam(p, -d, t)), thin);
   // a kilometre away the surf is a pale band, not white water
   col = mix(col, foamLight(-rd), clamp(foam, 0.0, 1.0) * mix(0.9, 0.3, ss(250.0, 1100.0, t)));
   return air(col, ro, sp, t, rd);
@@ -97,15 +196,22 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
   return out;
 }
 
+struct Backdrop {
+  @location(0) color: vec4f,
+  @builtin(frag_depth) depth: f32,
+};
+
 @fragment
-fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+fn fs_sky(in: SkyOut) -> Backdrop {
   let far = U.invViewProj * vec4<f32>(in.ndc, 0.5, 1.0);
   let ro = U.camPos.xyz;
   let rd = normalize(far.xyz / far.w - ro);
   if (rd.y < -1e-4) {
-    return vec4<f32>(seaAt(ro, rd, min((SEAY - ro.y) / rd.y, 60000.0)), 1.0);
+    let t = min((SEAY - ro.y) / rd.y, 60000.0);
+    let clip = U.viewProj * vec4f(ro + rd * t, 1.0);
+    return Backdrop(vec4f(seaAt(ro, rd, t), 1.0), clip.z / max(clip.w, NEAR));
   }
-  return vec4<f32>(skyAt(rd), 1.0);
+  return Backdrop(vec4f(skyAt(rd), 1.0), 0.0);
 }
 
 // ---------- ground ----------
@@ -128,6 +234,16 @@ fn vs_terrain(@location(0) a: vec2<f32>) -> TerrainOut {
   out.wp = vec3<f32>(p.x, h, p.y);
   out.pos = U.viewProj * vec4<f32>(out.wp, 1.0);
   return out;
+}
+
+// Only raised land belongs in the mirror. The wet beach must not occlude
+// the mirrored camera looking up through the water.
+@fragment
+fn fs_coast(in: TerrainOut) -> @location(0) vec4f {
+  let d = distance(U.camPos.xyz, in.wp);
+  if (in.wp.y < SEAY + 1.2 || d < 45.0) { discard; }
+  let ray = (in.wp - U.camPos.xyz) / d;
+  return vec4f(air(vec3f(0.008, 0.010, 0.012), U.camPos.xyz, in.wp, d, ray), 1.0);
 }
 
 // Sand grain: slope, tone and the odd pale grain, each octave dropped once it is finer than a pixel
@@ -273,7 +389,7 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     let q2 = p + vec2<f32>(0.0, ep);
     let tg = vec2<f32>(track(q1, bilin(pmTex, mapUv(q1))) - t0, track(q2, bilin(pmTex, mapUv(q2))) - t0) / ep;
     swept = ss(0.0, 0.6, x) * ss(2.3, 0.8, abs(pm.y));
-    g = g * (1.0 - 0.35 * swept) + tg;
+    g = mix(g, g * (1.0 - 0.35 * swept) + tg, ss(10.0, 19.0, inl));
     ao *= 1.0 - 0.38 * ss(0.0, -0.08, t0);
   }
   let gr = grain(p, foot);
@@ -307,7 +423,7 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
   var filmG = 0.0;
   var foamG = 0.0;
   if (inl < 26.0) {
-    let sw = swash(p.y, U.tip.w);
+    let sw = swash(p.y);
     inl += 0.35 * gn(p / 2.3, 494) + 0.14 * gn(p / 0.7, 495) + 0.05 * gn(p / 0.17, 496) * ss(30.0, 8.0, dist);
     let px = ss(30.0, 170.0, dist);
     // from the far end of the bay the wash is too thin to see; left on, it mirrors the whole horizon glow
@@ -317,11 +433,7 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     alb *= mix(1.0, 0.40, wetG);
     ao = mix(ao, 1.0, wetG);
     N = normalize(mix(N, Ns, wetG * 0.85));
-    let behind = sw.x - inl;
-    let lace = ss(-0.3, 0.5, gn(p / 1.3 + vec2<f32>(0.0, U.tip.w * 0.15), 497) + 0.6 * gn(p / 0.41, 498) * ss(60.0, 15.0, dist));
-    foamG = exp(-sq((behind - 0.10) / (0.22 + px))) * (0.55 + 0.45 * lace) + ss(0.2, 2.2, behind) * ss(6.0, 1.5, behind) * lace * 0.75;
-    foamG = max(foamG, exp(-sq((inl - sw.y + 0.5) / 0.16)) * ss(-0.1, 0.4, gn(p / 2.7, 493)) * 0.35 * (1.0 - px));
-    foamG = clamp(foamG, 0.0, 1.0) * near;
+    foamG = washFoam(p, inl, dist) * near;
   }
 
   // Dust in the air dims the sky and the arrow's light on the ground under it
@@ -363,13 +475,14 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
   }
 
   if (wetG > 0.0) {
+    let wk = wake(p) * mix(0.4, 1.0, filmG);
+    foamG = max(foamG, wk.z * filmG);
     let rg = mix(0.055, 0.017, filmG);
-    let nw = normalize(vec3<f32>(0.0, 1.0, 0.0) + vec3<f32>(-g.x, 0.0, -g.y) * 0.25
+    let nw = normalize(vec3<f32>(0.0, 1.0, 0.0) + vec3f(wk.x - g.x * 0.25, 0.0, wk.y - g.y * 0.25)
       + vec3<f32>(gr.x + 0.5 * gn(p / 0.8, 501), 0.0, gr.y + 0.5 * gn(p / 0.8, 502)) * rg * ss(90.0, 15.0, dist));
-    var Rf = reflect(-V, nw);
-    Rf.y = abs(Rf.y) + mix(0.05, 0.015, filmG);
+    let reflected = reflectedLight(wp, V, nw, mix(0.060, 0.026, filmG), mix(0.05, 0.015, filmG));
     let F = 0.022 + 0.978 * pow(1.0 - clamp(dot(nw, V), 0.0, 1.0), 5.0);
-    col = mix(col, col * 0.55 + skyAt(normalize(Rf)) * F * mix(0.80, 1.0, filmG) + irr(vec3<f32>(0.0, 1.0, 0.0)) * vec3<f32>(0.010, 0.013, 0.012) * filmG, wetG);
+    col = mix(col, col * 0.55 + reflected * F * mix(0.80, 1.0, filmG) + irr(vec3<f32>(0.0, 1.0, 0.0)) * vec3<f32>(0.010, 0.013, 0.012) * filmG, wetG);
   }
   col = mix(col, foamLight(V), foamG * 0.88);
   return vec4<f32>(air(col, cam, wp, dist, -V), 1.0);

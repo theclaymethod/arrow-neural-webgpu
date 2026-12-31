@@ -17,6 +17,7 @@ struct SceneUniforms {
   lens: vec4<f32>,          // focus distance, tan(fov/2), launch s, arrow speed m/s
   segA: array<vec4<f32>, 6>,// light segments on the arrow and its trail: start, w = strength per metre
   segB: array<vec4<f32>, 6>,// end
+  mirrorVP: mat4x4<f32>,
 };
 
 const PATH_N: u32 = 1024u;

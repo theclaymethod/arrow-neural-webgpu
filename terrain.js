@@ -313,3 +313,41 @@ export function bakeTerrain(path) {
 
   return { shore, pm, ground, inland };
 }
+
+// Relate's three overlapping surges. Sample along the coast once per frame.
+// Each pair stores the edge of the moving film and the furthest damp sand.
+export function buildSwash() {
+  const table = new Float32Array(512 * 2);
+  const fract = (v) => v - Math.floor(v);
+  function lobe(a, width, seed) {
+    const c = a / width, base = Math.floor(c);
+    let reach = 0;
+    for (let k = base - 1; k <= base + 1; k++) {
+      const r1 = fract(Math.sin((k + seed) * 127.1) * 43758.5453);
+      const r2 = fract(Math.sin((k + seed) * 311.7) * 24634.634);
+      const x = (c - (k + 0.5 + 0.45 * (r1 - 0.5))) / (0.6 + 0.4 * r2);
+      reach = Math.max(reach, (0.42 + 0.58 * r2) * Math.sqrt(Math.max(0, 1 - x * x)));
+    }
+    return reach;
+  }
+  const beach = Array.from({ length: table.length / 2 }, (_, j) => {
+    const z = -1010 + 2.4 * j;
+    return { z, wet: Math.max(5.5 + 12.5 * lobe(z + 11, 31, 91), 4.5 + 10 * lobe(z, 19, 53)) };
+  });
+  return (time) => {
+    const waves = [0, 1, 2].map(i => {
+      const phase = (time * 0.9 + 40) / 8.6 + i * 0.36, f = fract(phase);
+      const run = f < 0.3 ? Math.sin(f / 0.3 * Math.PI / 2) : Math.cos((f - 0.3) / 0.7 * Math.PI / 2) ** 1.25;
+      return { run, seed: Math.floor(phase) * 7 + i * 13 };
+    });
+    beach.forEach(({ z, wet }, j) => {
+      let edge = 1.5;
+      waves.forEach(({ run, seed }, i) => {
+        edge = Math.max(edge, 1.5 + (6 + 9 * lobe(z + i * 37, i === 1 ? 17 : 27, seed)) * run);
+      });
+      table[j * 2] = edge;
+      table[j * 2 + 1] = Math.max(wet, edge + 0.3);
+    });
+    return table;
+  };
+}

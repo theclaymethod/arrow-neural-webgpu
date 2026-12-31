@@ -9,7 +9,7 @@ import {
   buildTrailGeometry,
   frameAtPath,
 } from "./geometry.js";
-import { bakeTerrain, coastLines, PM_N, SHORE_N } from "./terrain.js";
+import { bakeTerrain, buildSwash, coastLines, SEAY, PM_N, SHORE_N } from "./terrain.js";
 import { planCamera } from "./camera.js";
 import { buildDustTable, DUST_T0 } from "./dust.js";
 
@@ -18,8 +18,6 @@ const RAD = Math.PI / 180;
 const NEAR = 0.1;
 const SHUTTER = 1 / 50;
 const TAIL = 0.85;
-const CYCLE_START = 2.0;
-const CYCLE_END = 9.0;
 const SIM_STEP = 0.04;
 const DUST_LIFE = 7.7;
 
@@ -332,7 +330,11 @@ async function init() {
   const coastBuf = bufferFrom(coastData, STORAGE);
   const weightsBuf = bufferFrom(spatialUniforms, UNIFORM);
   const particleBuf = device.createBuffer({ size: particleCount * 16, usage: STORAGE });
-  const sceneBuf = device.createBuffer({ size: 544, usage: UNIFORM | COPY_DST });
+  const sceneData = new Float32Array(152);
+  const sceneBuffer = () => device.createBuffer({ size: sceneData.byteLength, usage: UNIFORM | COPY_DST });
+  const sceneBuf = sceneBuffer(), mirrorBuf = sceneBuffer();
+  const swash = buildSwash();
+  const swashBuf = bufferFrom(swash(0), STORAGE);
   const simBuf = device.createBuffer({ size: 160, usage: UNIFORM | COPY_DST });
   const filmBuf = device.createBuffer({ size: filmDim * 4, usage: UNIFORM | COPY_DST });
 
@@ -494,10 +496,10 @@ async function init() {
       stored(14),
     ],
   });
-  const litGroup = device.createBindGroup({
+  const litBindings = (cameraBuffer) => device.createBindGroup({
     layout: litLayout,
     entries: [
-      { binding: 0, resource: { buffer: sceneBuf } },
+      { binding: 0, resource: { buffer: cameraBuffer } },
       { binding: 1, resource: { buffer: pathBuf } },
       { binding: 2, resource: pmTex.view },
       { binding: 3, resource: shoreTex.view },
@@ -514,6 +516,9 @@ async function init() {
       { binding: 14, resource: { buffer: gustOfBuf } },
     ],
   });
+  const litGroup = litBindings(sceneBuf), mirrorGroup = litBindings(mirrorBuf);
+  const waterLayout = device.createBindGroupLayout({ entries: [sampled(0), sampled(1), stored(2)] });
+  const waterPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [litLayout, waterLayout] });
   const litPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [litLayout] });
   const depthLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: VF, texture: { sampleType: "depth" } }] });
   const lightLayout = device.createBindGroupLayout({
@@ -532,6 +537,8 @@ async function init() {
     ib: geo.indices ? bufferFrom(geo.indices, INDEX) : null,
   });
   const groundGeo = mesh(buildPolarGrid(640, 448));
+  const coastGeo = mesh(buildPolarGrid(180, 192));
+  const silhouetteGeo = mesh(buildSquareGrid(48));
   const stackGeo = mesh(buildSquareGrid(96));
   const arrowGeo = mesh(buildArrowHeadMesh());
   const trailGeo = mesh(buildTrailGeometry(120, 24));
@@ -542,7 +549,7 @@ async function init() {
   const quadIB = bufferFrom(new Uint32Array([0, 1, 2, 2, 1, 5]), INDEX);
 
   // ---------- scene pipelines ----------
-  const BACKDROP = { depthWriteEnabled: false, depthCompare: "always" };
+  const BACKDROP = { depthWriteEnabled: true, depthCompare: "always" };
   const SOLID = { depthWriteEnabled: true, depthCompare: "greater" };
   const GLOW = { depthWriteEnabled: false, depthCompare: "greater-equal" };
   const premultiplied = {
@@ -558,16 +565,17 @@ async function init() {
     stepMode,
     attributes: [{ shaderLocation, offset: 0, format }],
   });
-  const scenePipe = (vertex, fragment, buffers, depth, blend) =>
+  const scenePipe = (vertex, fragment, buffers, depth, blend, layout = litPipeLayout) =>
     device.createRenderPipeline({
-      layout: litPipeLayout,
+      layout,
       vertex: { module: sceneMod, entryPoint: vertex, buffers },
       fragment: { module: sceneMod, entryPoint: fragment, targets: [{ format: "rgba16float", blend }] },
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil: { format: "depth32float", ...depth },
     });
-  const skyPipe = scenePipe("vs_sky", "fs_sky", [], BACKDROP);
-  const terrainPipe = scenePipe("vs_terrain", "fs_terrain", [attribute(0, "float32x2")], SOLID);
+  const skyPipe = scenePipe("vs_sky", "fs_sky", [], BACKDROP, undefined, waterPipeLayout);
+  const terrainPipe = scenePipe("vs_terrain", "fs_terrain", [attribute(0, "float32x2")], SOLID, undefined, waterPipeLayout);
+  const coastPipe = scenePipe("vs_terrain", "fs_coast", [attribute(0, "float32x2")], SOLID);
   const stackPipe = scenePipe("vs_stack", "fs_stack", [attribute(0, "float32x2")], SOLID);
   const arrowPipe = scenePipe(
     "vs_arrow",
@@ -596,6 +604,12 @@ async function init() {
       },
       primitive: { topology: "triangle-list" },
     });
+  const plumePipe = device.createRenderPipeline({
+    layout: dustPipeLayout,
+    vertex: { module: dustMod, entryPoint: "vs_plume" },
+    fragment: { module: dustMod, entryPoint: "fs_plume", targets: [{ format: "rgba16float", blend: premultiplied }] },
+    depthStencil: { format: "depth32float", ...GLOW },
+  });
   const grainPipe = dustPipe("vs_dust", "fs_dust");
   const mistPipe = dustPipe("vs_mist", "fs_mist");
   for (const v of volumes) {
@@ -694,6 +708,9 @@ async function init() {
     };
     const hdrA = make(w, h, "rgba16float"), hdrB = make(w, h, "rgba16float");
     const depth = make(w, h, "depth32float");
+    const coast = make(w >> 1, h >> 1, "rgba16float");
+    const reflection = make(w >> 1, h >> 1, "rgba16float");
+    const mirrorDepth = make(w >> 1, h >> 1, "depth32float");
     const grainLight = make(w, h, "rgba16float"), grainDepth = make(w, h, "r16float");
     const mistLight = make(w >> 2, h >> 2, "rgba16float"), mistDepth = make(w >> 2, h >> 2, "r16float");
     const bloom = Array.from({ length: BLOOM_LEVELS }, (_, i) => make(w >> (i + 1), h >> (i + 1), "rgba16float"));
@@ -702,6 +719,14 @@ async function init() {
       textures,
       params: bloomParams,
       hdrA, hdrB, depth, grainLight, grainDepth, mistLight, mistDepth, bloom,
+      coast, reflection, mirrorDepth,
+      waterGroup: device.createBindGroup({
+        layout: waterLayout,
+        entries: [
+          { binding: 0, resource: coast.view }, { binding: 1, resource: reflection.view },
+          { binding: 2, resource: { buffer: swashBuf } },
+        ],
+      }),
       depthGroup: device.createBindGroup({ layout: depthLayout, entries: [{ binding: 0, resource: depth.view }] }),
       motion: postGroup([hdrA], depth, motionParams),
       dof: postGroup([hdrB], depth, dofParams),
@@ -786,7 +811,6 @@ async function init() {
 
   const phaseAt = (t) => (((t * 0.28) % 1) + 1) % 1;
 
-  const sceneData = new Float32Array(136);
   function writeScene(t, dustStep) {
     const s = path.sOf(t);
     const now = viewAt(t), before = viewAt(t - SHUTTER);
@@ -819,7 +843,20 @@ async function init() {
       d.set([...arrowPoint(s, b0, u0), strength], 88 + i * 4);
       d.set([...arrowPoint(s, b1, u1), 0], 112 + i * 4);
     });
+    // Reflect the camera about the local water film. Overscan keeps the
+    // reflection in frame when the waves bend it in from beyond the screen.
+    const plane = clamp(frame.ground, SEAY, SEAY + 1);
+    const mirror = mat4Mul(now.viewProj, [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 2 * plane, 0, 1]);
+    for (let i = 0; i < 16; i++) if (i % 4 < 2) mirror[i] *= 0.8;
+    d.set(mirror, 136);
     device.queue.writeBuffer(sceneBuf, 0, d);
+    device.queue.writeBuffer(swashBuf, 0, swash(path.worldTime(t)));
+    d.set(mirror, 0);
+    d[49] = 2 * plane - d[49];
+    d[68] = targets.reflection.width;
+    d[69] = targets.reflection.height;
+    d[85] /= 0.8;
+    device.queue.writeBuffer(mirrorBuf, 0, d);
 
     const a1 = projectPoint(now.viewProj, body);
     const a0 = projectPoint(before.viewProj, arrowPoint(path.sOf(t - SHUTTER), 0.8, 0.05));
@@ -904,6 +941,54 @@ async function init() {
   }
   const cleared = (t) => ({ view: t.view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] });
 
+  function drawArrow(scene) {
+    scene.setPipeline(arrowPipe);
+    scene.setVertexBuffer(0, arrowGeo.vb);
+    scene.draw(arrowGeo.vertexCount);
+    scene.setPipeline(trailPipe);
+    scene.setVertexBuffer(0, trailGeo.vb);
+    scene.setIndexBuffer(trailGeo.ib, "uint32");
+    scene.drawIndexed(trailGeo.indexCount);
+    scene.setPipeline(threadsPipe);
+    scene.setVertexBuffer(0, threadsGeo.vb);
+    scene.setVertexBuffer(1, threadsA);
+    scene.setVertexBuffer(2, threadsB);
+    scene.setIndexBuffer(threadsGeo.ib, "uint32");
+    scene.drawIndexed(threadsGeo.indexCount, threadsGeo.instanceCount);
+  }
+
+  function drawReflections(enc, g) {
+    const beginMirror = (target) => {
+      const pass = enc.beginRenderPass({
+        colorAttachments: [cleared(target)],
+        depthStencilAttachment: { view: g.mirrorDepth.view, depthLoadOp: "clear", depthStoreOp: "discard", depthClearValue: 0 },
+      });
+      pass.setBindGroup(0, mirrorGroup);
+      return pass;
+    };
+    // Separate coast and foreground so that distant cliffs can smear
+    // vertically in the swell without losing the fine threads near the lens.
+    const coast = beginMirror(g.coast);
+    coast.setPipeline(coastPipe);
+    coast.setVertexBuffer(0, coastGeo.vb);
+    coast.setIndexBuffer(coastGeo.ib, "uint32");
+    coast.drawIndexed(coastGeo.indexCount);
+    coast.setPipeline(stackPipe);
+    coast.setVertexBuffer(0, silhouetteGeo.vb);
+    coast.setIndexBuffer(silhouetteGeo.ib, "uint32");
+    coast.drawIndexed(silhouetteGeo.indexCount, 7);
+    coast.end();
+
+    const glow = beginMirror(g.reflection);
+    drawArrow(glow);
+    glow.setPipeline(plumePipe);
+    glow.setBindGroup(1, g.depthGroup);
+    glow.setBindGroup(2, lightGroup);
+    glow.setIndexBuffer(quadIB, "uint32");
+    glow.drawIndexed(6, Math.floor(particleCount / 8));
+    glow.end();
+  }
+
   let frameNo = 0;
   function drawFrame(t, replayStep) {
     const lens = writeScene(t, advanceDust(path.dustTime(t), replayStep));
@@ -924,11 +1009,13 @@ async function init() {
     }
     for (const v of volumes) fullscreen(enc, v.sum.view, sumPipe, v.sumGroup);
 
+    drawReflections(enc, g);
     const scene = enc.beginRenderPass({
       colorAttachments: [cleared(g.hdrA)],
       depthStencilAttachment: { view: g.depth.view, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 0.0 },
     });
     scene.setBindGroup(0, litGroup);
+    scene.setBindGroup(1, g.waterGroup);
     scene.setPipeline(skyPipe);
     scene.draw(3);
     scene.setPipeline(terrainPipe);
@@ -939,19 +1026,7 @@ async function init() {
     scene.setVertexBuffer(0, stackGeo.vb);
     scene.setIndexBuffer(stackGeo.ib, "uint32");
     scene.drawIndexed(stackGeo.indexCount, 7);
-    scene.setPipeline(arrowPipe);
-    scene.setVertexBuffer(0, arrowGeo.vb);
-    scene.draw(arrowGeo.vertexCount);
-    scene.setPipeline(trailPipe);
-    scene.setVertexBuffer(0, trailGeo.vb);
-    scene.setIndexBuffer(trailGeo.ib, "uint32");
-    scene.drawIndexed(trailGeo.indexCount);
-    scene.setPipeline(threadsPipe);
-    scene.setVertexBuffer(0, threadsGeo.vb);
-    scene.setVertexBuffer(1, threadsA);
-    scene.setVertexBuffer(2, threadsB);
-    scene.setIndexBuffer(threadsGeo.ib, "uint32");
-    scene.drawIndexed(threadsGeo.indexCount, threadsGeo.instanceCount);
+    drawArrow(scene);
     scene.end();
 
     const grains = enc.beginRenderPass({ colorAttachments: [cleared(g.grainLight), cleared(g.grainDepth)] });
@@ -1084,7 +1159,7 @@ async function init() {
     fpsSmooth = fpsSmooth * 0.9 + (1 / rawDt) * 0.1;
 
     if (state.playing) state.time += rawDt * state.timeScale;
-    if (state.time > CYCLE_END) state.time = CYCLE_START;
+    if (state.time >= path.duration) state.time %= path.duration;
     fly(rawDt);
     drawFrame(state.time, SIM_STEP * 2.5);
     frameCount++;
