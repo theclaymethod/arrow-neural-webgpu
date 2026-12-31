@@ -338,6 +338,15 @@ async function init() {
 
   // ---------- one-off bakes: ground, ripple detail, distant coast, eddy field ----------
   const FRAG = GPUShaderStage.FRAGMENT;
+  // Arrays follow WGSL binding order. Sparse layouts keep explicit slot numbers.
+  function bind(layout, resources) {
+    const entries = Object.entries(resources).map(([slot, value]) => ({
+      binding: Number(slot),
+      resource: value instanceof GPUBuffer ? { buffer: value } : value,
+    }));
+    return device.createBindGroup({ layout, entries });
+  }
+
   const bakeLayout = device.createBindGroupLayout({
     entries: [
       ...[0, 1, 2, 3].map((binding) => ({ binding, visibility: FRAG, texture: { sampleType: "unfilterable-float" } })),
@@ -356,17 +365,7 @@ async function init() {
     });
     const sizeBuf = bufferFrom(new Float32Array([target.width >> mip, coast.shore.length / 2, coast.cliff.length / 2, 0]), UNIFORM);
     const source = mip > 0 ? from.texture.createView({ baseMipLevel: mip - 1, mipLevelCount: 1 }) : from.view;
-    const group = device.createBindGroup({
-      layout: bakeLayout,
-      entries: [
-        { binding: 0, resource: pmTex.view },
-        { binding: 1, resource: shoreTex.view },
-        { binding: 2, resource: source },
-        { binding: 3, resource: also.view },
-        { binding: 4, resource: { buffer: coastBuf } },
-        { binding: 5, resource: { buffer: sizeBuf } },
-      ],
-    });
+    const group = bind(bakeLayout, [pmTex.view, shoreTex.view, source, also.view, coastBuf, sizeBuf]);
     const enc = device.createCommandEncoder();
     const pass = enc.beginRenderPass({
       colorAttachments: [{ view: target.texture.createView({ baseMipLevel: mip, mipLevelCount: 1 }), loadOp: "clear", storeOp: "store" }],
@@ -407,7 +406,7 @@ async function init() {
     const enc = device.createCommandEncoder();
     const pass = enc.beginComputePass();
     pass.setPipeline(pipe);
-    pass.setBindGroup(0, device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: curlTex.createView() }] }));
+    pass.setBindGroup(0, bind(pipe.getBindGroupLayout(0), [curlTex.createView()]));
     pass.dispatchWorkgroups(16, 16, 16);
     pass.end();
     device.queue.submit([enc.finish()]);
@@ -437,20 +436,17 @@ async function init() {
     compute: { module: simMod, entryPoint: "cs_step" },
   });
   const windSampler = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "repeat", addressModeV: "repeat", addressModeW: "repeat" });
-  const simGroup = device.createBindGroup({
-    layout: simLayout,
-    entries: [
-      { binding: 0, resource: { buffer: simBuf, size: simData.byteLength } },
-      { binding: 1, resource: { buffer: particleBuf } },
-      { binding: 2, resource: { buffer: gustBuf } },
-      { binding: 3, resource: { buffer: gustOfBuf } },
-      { binding: 4, resource: macroTex.view },
-      { binding: 5, resource: { buffer: weightsBuf } },
-      { binding: 7, resource: curlTex.createView() },
-      { binding: 8, resource: windSampler },
-      { binding: 9, resource: pmTex.view },
-      { binding: 10, resource: { buffer: pathBuf } },
-    ],
+  const simGroup = bind(simLayout, {
+    0: { buffer: simBuf, size: simData.byteLength },
+    1: particleBuf,
+    2: gustBuf,
+    3: gustOfBuf,
+    4: macroTex.view,
+    5: weightsBuf,
+    7: curlTex.createView(),
+    8: windSampler,
+    9: pmTex.view,
+    10: pathBuf,
   });
 
   // ---------- resources every lit pass shares ----------
@@ -483,26 +479,17 @@ async function init() {
       stored(14),
     ],
   });
-  const litBindings = (cameraBuffer) => device.createBindGroup({
-    layout: litLayout,
-    entries: [
-      { binding: 0, resource: { buffer: cameraBuffer } },
-      { binding: 1, resource: { buffer: pathBuf } },
-      { binding: 2, resource: pmTex.view },
-      { binding: 3, resource: shoreTex.view },
-      { binding: 4, resource: macroTex.view },
-      { binding: 5, resource: heroTex.view },
-      { binding: 6, resource: heroHTex.view },
-      { binding: 7, resource: farTex.view },
-      { binding: 8, resource: device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", maxAnisotropy: 8 }) },
-      { binding: 9, resource: { buffer: particleBuf } },
-      { binding: 10, resource: { buffer: gustBuf } },
-      { binding: 11, resource: volumes[0].sum.view },
-      { binding: 12, resource: volumes[1].sum.view },
-      { binding: 13, resource: volumes[2].sum.view },
-      { binding: 14, resource: { buffer: gustOfBuf } },
-    ],
+  const terrainSampler = device.createSampler({
+    magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", maxAnisotropy: 8,
   });
+  const litBindings = (cameraBuffer) => bind(litLayout, [
+    cameraBuffer, pathBuf,
+    pmTex.view, shoreTex.view, macroTex.view,
+    heroTex.view, heroHTex.view, farTex.view,
+    terrainSampler, particleBuf, gustBuf,
+    ...volumes.map(v => v.sum.view),
+    gustOfBuf,
+  ]);
   const litGroup = litBindings(sceneBuf), mirrorGroup = litBindings(mirrorBuf);
   const waterLayout = device.createBindGroupLayout({ entries: [sampled(0), sampled(1), stored(2), sampled(3)] });
   const waterPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [litLayout, waterLayout] });
@@ -511,10 +498,7 @@ async function init() {
   const lightLayout = device.createBindGroupLayout({
     entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } }],
   });
-  const lightGroup = device.createBindGroup({
-    layout: lightLayout,
-    entries: [{ binding: 0, resource: { buffer: bufferFrom(lightWeights, UNIFORM) } }],
-  });
+  const lightGroup = bind(lightLayout, [{ buffer: bufferFrom(lightWeights, UNIFORM) }]);
   const dustPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [litLayout, depthLayout, lightLayout] });
 
   // ---------- geometry ----------
@@ -586,19 +570,13 @@ async function init() {
   const sprayStep = device.createComputePipeline({
     layout: "auto", compute: { module: sprayMod, entryPoint: "cs_spray" },
   });
-  const windBindings = [
-    { binding: 1, resource: curlTex.createView() },
-    { binding: 2, resource: windSampler },
-  ];
-  const sprayInputs = device.createBindGroup({
-    layout: sprayStep.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: sceneBuf } },
-      { binding: 1, resource: { buffer: pathBuf } },
-      { binding: 15, resource: { buffer: dropBuf } },
-    ],
+  const windBindings = { 1: curlTex.createView(), 2: windSampler };
+  const sprayInputs = bind(sprayStep.getBindGroupLayout(0), {
+    0: sceneBuf,
+    1: pathBuf,
+    15: dropBuf,
   });
-  const sprayWind = device.createBindGroup({ layout: sprayStep.getBindGroupLayout(1), entries: windBindings });
+  const sprayWind = bind(sprayStep.getBindGroupLayout(1), windBindings);
   const sprayLayout = device.createBindGroupLayout({ entries: [
     sampled(0),
     { binding: 1, visibility: VF, texture: { viewDimension: "3d" } },
@@ -606,12 +584,13 @@ async function init() {
     stored(3),
   ] });
   const sprayPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [litLayout, sprayLayout] });
-  const sprayPipe = (name, constants = {}) => device.createRenderPipeline({
-    layout: sprayPipeLayout,
-    vertex: { module: sprayMod, entryPoint: "vs_" + name, constants },
-    fragment: { module: sprayMod, entryPoint: "fs_" + name, targets: [{ format: "rgba16float", blend: premultiplied }] },
+  const glowPipe = (layout, module, name, constants = {}) => device.createRenderPipeline({
+    layout,
+    vertex: { module, entryPoint: "vs_" + name, constants },
+    fragment: { module, entryPoint: "fs_" + name, targets: [{ format: "rgba16float", blend: premultiplied }] },
     depthStencil: { format: "depth32float", ...GLOW },
   });
+  const sprayPipe = (name, constants) => glowPipe(sprayPipeLayout, sprayMod, name, constants);
   const sheetPipe = sprayPipe("sheet", { COLS: SHEET_COLS });
   const dropPipe = sprayPipe("drop");
   const spumePipe = sprayPipe("spume");
@@ -628,12 +607,7 @@ async function init() {
       },
       primitive: { topology: "triangle-list" },
     });
-  const plumePipe = device.createRenderPipeline({
-    layout: dustPipeLayout,
-    vertex: { module: dustMod, entryPoint: "vs_plume" },
-    fragment: { module: dustMod, entryPoint: "fs_plume", targets: [{ format: "rgba16float", blend: premultiplied }] },
-    depthStencil: { format: "depth32float", ...GLOW },
-  });
+  const plumePipe = glowPipe(dustPipeLayout, dustMod, "plume");
   const grainPipe = dustPipe("vs_dust", "fs_dust");
   const mistPipe = dustPipe("vs_mist", "fs_mist");
   for (const v of volumes) {
@@ -687,26 +661,19 @@ async function init() {
     return { buffer, set };
   };
   const postGroup = (textures, depth, parameters) =>
-    device.createBindGroup({
-      layout: postLayout,
-      entries: [
-        { binding: 0, resource: linearSamp },
-        ...[0, 1, 2, 3, 4].map((i) => ({ binding: i + 1, resource: (textures[i] ?? blank).view })),
-        { binding: 6, resource: (depth ?? blankDepth).view },
-        { binding: 7, resource: { buffer: parameters.buffer } },
-        { binding: 8, resource: { buffer: sceneBuf } },
-      ],
-    });
+    bind(postLayout, [
+      linearSamp,
+      ...Array.from({ length: 5 }, (_, i) => (textures[i] ?? blank).view),
+      (depth ?? blankDepth).view,
+      parameters.buffer, sceneBuf,
+    ]);
   for (const v of volumes) {
     const params = postParams([...v.n, v.tiles, v.raw.width, v.raw.height]);
-    v.sumGroup = device.createBindGroup({
-      layout: sumPipe.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: linearSamp },
-        { binding: 1, resource: v.raw.view },
-        { binding: 7, resource: { buffer: params.buffer } },
-        { binding: 9, resource: v.sum.view },
-      ],
+    v.sumGroup = bind(sumPipe.getBindGroupLayout(0), {
+      0: linearSamp,
+      1: v.raw.view,
+      7: params.buffer,
+      9: v.sum.view,
     });
   }
   const motionParams = postParams();
@@ -715,7 +682,7 @@ async function init() {
   const finalParams = postParams();
 
   let width = 0, height = 0;
-  let targets = null, dirty = true;
+  let targets = null;
 
   function allocateTargets() {
     if (!canvas.clientWidth || !canvas.clientHeight) return false;
@@ -723,7 +690,6 @@ async function init() {
     const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
     if (w === width && h === height) return true;
-    dirty = true;
     width = w;
     height = h;
     canvas.width = w;
@@ -759,17 +725,9 @@ async function init() {
       params: bloomParams,
       hdrA, hdrB, depth, grainLight, grainDepth, mistLight, mistDepth, bloom,
       coast, reflection, sprayMirror, mirrorDepth,
-      sprayGroup: device.createBindGroup({ layout: sprayLayout, entries: [
-        { binding: 0, resource: hdrA.view }, ...windBindings, { binding: 3, resource: { buffer: dropBuf } },
-      ] }),
-      waterGroup: device.createBindGroup({
-        layout: waterLayout,
-        entries: [
-          { binding: 0, resource: coast.view }, { binding: 1, resource: reflection.view },
-          { binding: 2, resource: { buffer: swashBuf } }, { binding: 3, resource: sprayMirror.view },
-        ],
-      }),
-      depthGroup: device.createBindGroup({ layout: depthLayout, entries: [{ binding: 0, resource: depth.view }] }),
+      sprayGroup: bind(sprayLayout, { 0: hdrA.view, ...windBindings, 3: dropBuf }),
+      waterGroup: bind(waterLayout, [coast.view, reflection.view, swashBuf, sprayMirror.view]),
+      depthGroup: bind(depthLayout, [depth.view]),
       motion: postGroup([hdrA], depth, motionParams),
       dof: postGroup([hdrB], depth, dofParams),
       dustOver: postGroup([hdrA, grainLight, grainDepth, mistLight, mistDepth], null, dustOverParams),
@@ -985,14 +943,18 @@ async function init() {
   }
   const cleared = (t) => ({ view: t.view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] });
 
+  function drawMesh(pass, pipeline, mesh, instances = 1) {
+    pass.setPipeline(pipeline);
+    pass.setVertexBuffer(0, mesh.vb);
+    pass.setIndexBuffer(mesh.ib, "uint32");
+    pass.drawIndexed(mesh.indexCount, instances);
+  }
+
   function drawArrow(scene) {
     scene.setPipeline(arrowPipe);
     scene.setVertexBuffer(0, arrowGeo.vb);
     scene.draw(arrowGeo.vertexCount);
-    scene.setPipeline(trailPipe);
-    scene.setVertexBuffer(0, trailGeo.vb);
-    scene.setIndexBuffer(trailGeo.ib, "uint32");
-    scene.drawIndexed(trailGeo.indexCount);
+    drawMesh(scene, trailPipe, trailGeo);
     scene.setPipeline(threadsPipe);
     scene.setVertexBuffer(0, threadsGeo.vb);
     scene.setVertexBuffer(1, threadsA);
@@ -1032,14 +994,8 @@ async function init() {
     // Separate coast and foreground so that distant cliffs can smear
     // vertically in the swell without losing the fine threads near the lens.
     const coast = beginMirror(g.coast);
-    coast.setPipeline(coastPipe);
-    coast.setVertexBuffer(0, coastGeo.vb);
-    coast.setIndexBuffer(coastGeo.ib, "uint32");
-    coast.drawIndexed(coastGeo.indexCount);
-    coast.setPipeline(stackPipe);
-    coast.setVertexBuffer(0, silhouetteGeo.vb);
-    coast.setIndexBuffer(silhouetteGeo.ib, "uint32");
-    coast.drawIndexed(silhouetteGeo.indexCount, 7);
+    drawMesh(coast, coastPipe, coastGeo);
+    drawMesh(coast, stackPipe, silhouetteGeo, 7);
     coast.end();
 
     const glow = beginMirror(g.reflection);
@@ -1106,14 +1062,8 @@ async function init() {
     scene.setBindGroup(1, g.waterGroup);
     scene.setPipeline(skyPipe);
     scene.draw(3);
-    scene.setPipeline(terrainPipe);
-    scene.setVertexBuffer(0, groundGeo.vb);
-    scene.setIndexBuffer(groundGeo.ib, "uint32");
-    scene.drawIndexed(groundGeo.indexCount);
-    scene.setPipeline(stackPipe);
-    scene.setVertexBuffer(0, stackGeo.vb);
-    scene.setIndexBuffer(stackGeo.ib, "uint32");
-    scene.drawIndexed(stackGeo.indexCount, 7);
+    drawMesh(scene, terrainPipe, groundGeo);
+    drawMesh(scene, stackPipe, stackGeo, 7);
     drawArrow(scene);
     scene.end();
 
@@ -1159,19 +1109,14 @@ async function init() {
   const speedVal = document.getElementById("speed-value");
 
   function syncUI() {
-    dirty = true;
     btnPlay.textContent = state.playing ? "Pause" : "Play";
     btnPlay.setAttribute("aria-pressed", String(!state.playing));
     for (const b of takeBtns) {
       const active = !state.freeCam && Number(b.dataset.take) === state.take;
-      b.classList.toggle("active", active);
       b.setAttribute("aria-pressed", String(active));
     }
-    btnNeural.classList.toggle("active", state.flowMode === 0);
     btnNeural.setAttribute("aria-pressed", String(state.flowMode === 0));
-    btnAnalytic.classList.toggle("active", state.flowMode === 1);
     btnAnalytic.setAttribute("aria-pressed", String(state.flowMode === 1));
-    btnLight.classList.toggle("active", state.neuralLight);
     btnLight.setAttribute("aria-pressed", String(state.neuralLight));
     speedSlider.value = String(state.timeScale);
     speedVal.textContent = `${state.timeScale.toFixed(2)}×`;
@@ -1186,7 +1131,6 @@ async function init() {
   }
 
   function enterFreeCam() {
-    dirty = true;
     if (state.freeCam) {
       wake();
       return;
@@ -1287,18 +1231,16 @@ async function init() {
 
   function wake() {
     if (rafId || state.manualDrive || failed || document.hidden) return;
-    if (!state.playing && !dirty && !keysHeld.size) return;
     lastNow = performance.now();
     rafId = requestAnimationFrame(renderFrame);
   }
 
-  window.addEventListener("resize", () => { dirty = true; wake(); });
+  window.addEventListener("resize", wake);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       cancelAnimationFrame(rafId);
       rafId = 0;
     } else {
-      dirty = true;
       wake();
     }
   });
@@ -1307,7 +1249,6 @@ async function init() {
     rafId = 0;
     if (state.manualDrive || failed || document.hidden) return;
     if (!allocateTargets()) return;
-    if (!state.playing && !dirty && !keysHeld.size) return;
     const rawDt = clamp((now - lastNow) * 0.001, 0.001, 0.05);
     lastNow = now;
     frameTimes.push(rawDt * 1000);
@@ -1319,9 +1260,8 @@ async function init() {
     if (keysHeld.size) fly(rawDt);
     drawFrame(state.time, SIM_STEP * 2.5);
     if (frameCount === 0) loadingStatus.hidden = true;
-    dirty = false;
     frameCount++;
-    if (state.playing || dirty || keysHeld.size) rafId = requestAnimationFrame(renderFrame);
+    if (state.playing || keysHeld.size) rafId = requestAnimationFrame(renderFrame);
   }
 
   async function renderExact(t) {

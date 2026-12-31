@@ -127,7 +127,7 @@ body {
   gap: 2px;
 }
 
-.seg-btn.active {
+.seg-btn[aria-pressed="true"] {
   color: var(--accent);
   background: var(--surface-active);
   border-color: var(--accent-border);
