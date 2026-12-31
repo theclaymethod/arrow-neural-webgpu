@@ -83,16 +83,23 @@ struct VolCell {
   area: f32,
 };
 
-fn cellUv(uv: vec2<f32>, k: f32, n: vec3<f32>, tc: f32, a: vec2<f32>) -> vec2<f32> {
-  return (vec2<f32>(k % tc, floor(k / tc)) * n.xy + clamp(uv * n.xy, vec2<f32>(0.5), n.xy - 0.5)) / a;
-}
-
-fn pre(t: texture_2d<f32>, c: vec3<f32>, n: vec3<f32>, tc: f32, a: vec2<f32>) -> f32 {
+// Each RGBA texel holds four consecutive layers of accumulated optical depth.
+fn pre(t: texture_2d<f32>, c: vec3f, n: vec3f, tc: f32, a: vec2f) -> f32 {
   let f = clamp(c.z, 0.0, n.z - 0.001);
   let k = floor(f);
-  let b = textureSampleLevel(t, samp, cellUv(c.xy, k, n, tc, a), 0.0).x;
-  let z = textureSampleLevel(t, samp, cellUv(c.xy, max(k - 1.0, 0.0), n, tc, a), 0.0).x * step(0.5, k);
-  return mix(z, b, f - k);
+  let channel = u32(k) % 4u;
+  let cell = clamp(c.xy * n.xy, vec2f(0.5), n.xy - 0.5);
+  let size = a * vec2f(0.25, 1);
+  let tile = vec2f(floor((k % tc) / 4.0), floor(k / tc));
+  let values = textureSampleLevel(t, samp, (tile * n.xy + cell) / size, 0.0);
+  var previous = 0.0;
+  if (channel > 0u) {
+    previous = values[channel - 1u];
+  } else if (k > 0.0) {
+    let prior = vec2f(floor(((k - 1.0) % tc) / 4.0), floor((k - 1.0) / tc));
+    previous = textureSampleLevel(t, samp, (prior * n.xy + cell) / size, 0.0).w;
+  }
+  return mix(previous, values[channel], f - k);
 }
 
 fn ash(x: f32) -> f32 {

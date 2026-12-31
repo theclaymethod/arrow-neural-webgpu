@@ -1,7 +1,7 @@
 // Port of the original's camera operator (source/src/operator.js, timeline.js, coast/shot.js "main" take):
 // the whole take is solved up front as the smoothest yaw/pitch that keeps the arrow at its framing keys.
 
-import { frameAtPath, ARROW_H } from "./geometry.js";
+import { frameAtPath, ARROW_H, pchip, catmullRomArc } from "./geometry.js";
 
 const HZ = 120, RAD = Math.PI / 180, MU = 20, P0 = 0.5;
 export const SHOT_DUR = 19;
@@ -18,24 +18,7 @@ const RIG = {
   lean: [-5, 34, 0.55], glide: 0.34, tau: 1.9, shake: 0.45,
 };
 
-// Monotone cubic Hermite (Fritsch-Carlson): no overshoot between keys.
-export function pchip(k) {
-  const n = k.length, x = k.map((a) => a[0]), y = k.map((a) => a[1]), d = [], m = new Array(n).fill(0);
-  for (let i = 0; i < n - 1; i++) d[i] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-  m[0] = d[0]; m[n - 1] = d[n - 2];
-  for (let i = 1; i < n - 1; i++) {
-    if (d[i - 1] * d[i] <= 0) continue;
-    const h0 = x[i] - x[i - 1], h1 = x[i + 1] - x[i], w1 = 2 * h1 + h0, w2 = h1 + 2 * h0;
-    m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
-  }
-  return (t) => {
-    t = Math.min(Math.max(t, x[0]), x[n - 1]);
-    let i = 0;
-    while (i < n - 2 && t > x[i + 1]) i++;
-    const h = x[i + 1] - x[i], u = (t - x[i]) / h, u2 = u * u, u3 = u2 * u;
-    return (2 * u3 - 3 * u2 + 1) * y[i] + (u3 - 2 * u2 + u) * h * m[i] + (-2 * u3 + 3 * u2) * y[i + 1] + (u3 - u2) * h * m[i + 1];
-  };
-}
+export { pchip };
 
 // min Σ w(x−goal)² + μ Σ(velocity)² + λ Σ(jerk)², banded LDLᵀ.
 function smoothest(goal, w, tau) {
@@ -72,52 +55,13 @@ function gauss(a, sig) {
   return o;
 }
 
-// Centripetal Catmull-Rom with arc-length lookup (three.js CatmullRomCurve3 + getPointAt, 200 divisions)
-function arcCurve(pts) {
-  const l = pts.length;
-  const at = (i) => (i < 0 ? pts[0].map((v, c) => 2 * v - pts[1][c]) : i >= l ? pts[l - 1].map((v, c) => 2 * v - pts[l - 2][c]) : pts[i]);
-  const point = (t) => {
-    const p = (l - 1) * t;
-    let k = Math.floor(p), w = p - k;
-    if (w === 0 && k === l - 1) { k = l - 2; w = 1; }
-    const p0 = at(k - 1), p1 = at(k), p2 = at(k + 1), p3 = at(k + 2);
-    const dsq = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
-    let dt0 = Math.pow(dsq(p0, p1), 0.25), dt1 = Math.pow(dsq(p1, p2), 0.25), dt2 = Math.pow(dsq(p2, p3), 0.25);
-    if (dt1 < 1e-4) dt1 = 1; if (dt0 < 1e-4) dt0 = dt1; if (dt2 < 1e-4) dt2 = dt1;
-    return [0, 1, 2].map((c) => {
-      let t1 = (p1[c] - p0[c]) / dt0 - (p2[c] - p0[c]) / (dt0 + dt1) + (p2[c] - p1[c]) / dt1;
-      let t2 = (p2[c] - p1[c]) / dt1 - (p3[c] - p1[c]) / (dt1 + dt2) + (p3[c] - p2[c]) / dt2;
-      t1 *= dt1; t2 *= dt1;
-      return p1[c] + t1 * w + (-3 * p1[c] + 3 * p2[c] - 2 * t1 - t2) * w * w + (2 * p1[c] - 2 * p2[c] + t1 + t2) * w * w * w;
-    });
-  };
-  const DIV = 200, len = [0];
-  let last = point(0);
-  for (let i = 1; i <= DIV; i++) {
-    const q = point(i / DIV);
-    len.push(len[i - 1] + Math.hypot(q[0] - last[0], q[1] - last[1], q[2] - last[2]));
-    last = q;
-  }
-  return (u) => {
-    const target = u * len[DIV];
-    let lo = 0, hi = DIV;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (len[mid] < target) lo = mid + 1; else if (len[mid] > target) hi = mid - 1; else { hi = mid; break; }
-    }
-    const i = Math.max(hi, 0);
-    if (len[i] === target || i >= DIV) return point(i / DIV);
-    return point((i + (target - len[i]) / (len[i + 1] - len[i])) / DIV);
-  };
-}
-
 /**
  * Solves the camera for the whole take. `sOf(t)` is the arrow's distance along the path,
  * `ground(x, z)` the terrain height. Returns t -> { eye, yaw, pitch, roll, fov } (degrees).
  */
 export function planCamera(path, sOf, ground) {
   const n = Math.ceil((SHOT_DUR + 2 * P0) * HZ) + 1, T = (i) => i / HZ - P0;
-  const arc = arcCurve(ARC), dolly = pchip(DOLLY), blend = pchip(RIG.mix);
+  const arc = catmullRomArc(ARC, 200).pointAt, dolly = pchip(DOLLY), blend = pchip(RIG.mix);
   const ride = [1, 2, 3].map((c) => pchip(RIG.ride.map((k) => [k[0], k[c]])));
 
   const pos = [];

@@ -14,6 +14,7 @@ struct SimParams {
   netHalf: vec4<f32>,    // its half-size, w = asinh scale along the path
   boxOrg: vec4<f32>,     // world box the stirred air was simulated in
   boxSize: vec4<f32>,
+  film: array<vec4<f32>, 40>, // two loops of gamma and beta
 };
 
 // Aligned spatial weights of film_loop_40x2 (packed into vec4<f32> in JS at load time):
@@ -37,19 +38,12 @@ struct NeuralWeights {
   bo:  vec4<f32>,
 };
 
-// Per-frame FiLM modulation precomputed once on CPU from wt @ [sin(2pi t), cos(2pi t), sin(4pi t), cos(4pi t)] + bt
-// 2 loops x 2 (gamma, beta) x 10 vec4 = 40 vec4 (640 bytes)
-struct FilmParams {
-  gb: array<vec4<f32>, 40>,
-};
-
 @group(0) @binding(0) var<uniform> SIM: SimParams;
 @group(0) @binding(1) var<storage, read_write> particles: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> gusts: array<Gust>;
 @group(0) @binding(3) var<storage, read> gustOf: array<u32>;
 @group(0) @binding(4) var macroTex: texture_2d<f32>;
 @group(0) @binding(5) var<uniform> W: NeuralWeights;
-@group(0) @binding(6) var<uniform> FILM: FilmParams;
 @group(0) @binding(7) var curlTex: texture_3d<f32>;
 @group(0) @binding(8) var wrapSamp: sampler;
 @group(0) @binding(9) var pmTex: texture_2d<f32>;
@@ -112,7 +106,7 @@ fn evalNeuralWake(localPos: vec3<f32>) -> vec3<f32> {
     let gOff = k * 20u;
     let bOff = k * 20u + 10u;
     for (var g = 0u; g < 10u; g++) {
-      t[g] = h[g] * (vec4<f32>(1.0) + FILM.gb[gOff + g]) + FILM.gb[bOff + g];
+      t[g] = h[g] * (vec4<f32>(1.0) + SIM.film[gOff + g]) + SIM.film[bOff + g];
     }
     // wl1 + bl1 -> silu
     for (var g = 0u; g < 10u; g++) {

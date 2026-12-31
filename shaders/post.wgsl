@@ -48,23 +48,27 @@ fn jitter(fc: vec2<f32>, frame: f32) -> f32 {
   return fract(52.9829189 * fract(dot(fc + 5.588238 * (frame % 64.0), vec2<f32>(0.06711056, 0.00583715))));
 }
 
-// Layers of a deep shadow map summed from the light outwards. a = cells x, y, layers, tiles per row; b = atlas size
-@fragment
-fn fs_volAcc(in: VsOut) -> @location(0) vec4<f32> {
+// One invocation follows one light ray through every layer, in order.
+@group(0) @binding(9) var sums: texture_storage_2d<rgba16float, write>;
+@compute @workgroup_size(8, 8)
+fn accumulate(@builtin(global_invocation_id) id: vec3u) {
   let n = params.a.xy;
-  let tc = params.a.w;
-  let f = in.pos.xy;
-  let t = floor(f / n);
-  let c = f - t * n;
-  let k = i32(t.y * tc + t.x);
+  if (any(id.xy >= vec2u(n))) { return; }
+  let c = vec2f(id.xy) + 0.5;
+  let columns = u32(params.a.w);
   var s = 0.0;
-  for (var i = 0; i <= k; i++) {
-    let e = f32(i % 2) - 0.5;
-    let o = vec2<f32>(e, select(-e, e, i % 4 < 2));
-    let tile = vec2<f32>(f32(i) % tc, floor(f32(i) / tc));
-    s += textureSampleLevel(texA, linearSamp, (tile * n + clamp(c + o, vec2<f32>(0.5), n - 0.5)) / params.b.xy, 0.0).x;
+  var packed: vec4f;
+  for (var i = 0u; i < u32(params.a.z); i++) {
+    let e = f32(i % 2u) - 0.5;
+    let o = vec2f(e, select(-e, e, i % 4u < 2u));
+    let tile = vec2u(i % columns, i / columns);
+    let uv = (vec2f(tile) * n + clamp(c + o, vec2f(0.5), n - 0.5)) / params.b.xy;
+    s += textureSampleLevel(texA, linearSamp, uv, 0.0).x;
+    packed[i % 4u] = s;
+    if (i % 4u == 3u) {
+      textureStore(sums, vec2u(tile.x / 4u, tile.y) * vec2u(n) + id.xy, packed);
+    }
   }
-  return vec4<f32>(s, 0.0, 0.0, 0.0);
 }
 
 // Shutter: the background smears with the camera, the arrow with its own motion (panned with, it stays sharp).

@@ -3,7 +3,7 @@
 import {
   ARROW_H,
   buildArrowHeadMesh,
-  buildPolarGrid,
+  buildGrid,
   buildReferencePath,
   buildThreadsGeometry,
   buildTrailGeometry,
@@ -55,15 +55,9 @@ const vec3 = {
     const l = Math.hypot(a[0], a[1], a[2]) || 1;
     return [a[0] / l, a[1] / l, a[2] / l];
   },
-  lerp: (a, b, t) => [
-    a[0] + (b[0] - a[0]) * t,
-    a[1] + (b[1] - a[1]) * t,
-    a[2] + (b[2] - a[2]) * t,
-  ],
 };
 
-function mat4Mul(a, b) {
-  const out = new Float32Array(16);
+function mat4Mul(a, b, out) {
   for (let c = 0; c < 4; c++) {
     for (let r = 0; r < 4; r++) {
       let s = 0;
@@ -74,8 +68,7 @@ function mat4Mul(a, b) {
   return out;
 }
 
-function mat4Invert(m) {
-  const out = new Float32Array(16);
+function mat4Invert(m, out) {
   const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
   const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
   const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
@@ -95,7 +88,7 @@ function mat4Invert(m) {
   const b11 = a22 * a33 - a23 * a32;
 
   let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-  if (!det) return out;
+  if (!det) return out.fill(0);
   det = 1.0 / det;
 
   out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
@@ -145,85 +138,59 @@ function packNeuralUniforms(rawF32, meta) {
   const filmDim = 2 * H * K;    // 160 floats = 40 vec4
 
   const buf = new Float32Array((H * 6 + hv + H * hv + hv + H * hv + hv + 3 * hv + 1) * 4);
-  let vOff = 0;
 
-  const winSrc = offs.win.offset;
   for (let r = 0; r < H; r++) {
-    const dst = (vOff + r * 6) * 4;
-    const src = winSrc + r * 21;
-    for (let c = 0; c < 21; c++) buf[dst + c] = rawF32[src + c];
+    const start = offs.win.offset + r * 21;
+    buf.set(rawF32.subarray(start, start + 21), r * 24);
   }
-  vOff += H * 6;
-
-  buf.set(rawF32.subarray(offs.bin.offset, offs.bin.offset + H), vOff * 4); vOff += hv;
-  buf.set(rawF32.subarray(offs.wl1.offset, offs.wl1.offset + H * H), vOff * 4); vOff += H * hv;
-  buf.set(rawF32.subarray(offs.bl1.offset, offs.bl1.offset + H), vOff * 4); vOff += hv;
-  buf.set(rawF32.subarray(offs.wl2.offset, offs.wl2.offset + H * H), vOff * 4); vOff += H * hv;
-  buf.set(rawF32.subarray(offs.bl2.offset, offs.bl2.offset + H), vOff * 4); vOff += hv;
-  buf.set(rawF32.subarray(offs.wo.offset, offs.wo.offset + 3 * H), vOff * 4); vOff += 3 * hv;
-  buf[vOff * 4 + 0] = rawF32[offs.bo.offset + 0];
-  buf[vOff * 4 + 1] = rawF32[offs.bo.offset + 1];
-  buf[vOff * 4 + 2] = rawF32[offs.bo.offset + 2];
+  let offset = H * 24;
+  for (const name of ["bin", "wl1", "bl1", "wl2", "bl2", "wo", "bo"]) {
+    const part = offs[name];
+    buf.set(rawF32.subarray(part.offset, part.offset + part.size), offset);
+    offset += part.size;
+  }
 
   const wt = rawF32.slice(offs.wt.offset, offs.wt.offset + filmDim * 4);
   const bt = rawF32.slice(offs.bt.offset, offs.bt.offset + filmDim);
   return { spatialUniforms: buf, wt, bt, filmDim };
 }
 
-function computeFilmUniform(wt, bt, filmDim, phase01) {
+function computeFilmUniform(wt, bt, out, phase01) {
   const th = phase01 * Math.PI * 2;
   const x0 = Math.sin(th), x1 = Math.cos(th), x2 = Math.sin(2 * th), x3 = Math.cos(2 * th);
-  const out = new Float32Array(filmDim);
-  for (let i = 0; i < filmDim; i++) {
+  for (let i = 0; i < out.length; i++) {
     const row = i * 4;
     out[i] = wt[row] * x0 + wt[row + 1] * x1 + wt[row + 2] * x2 + wt[row + 3] * x3 + bt[i];
   }
-  return out;
 }
 
-// Reversed, infinite projection: depth = NEAR / distance, so the far coast keeps its precision
-function projection(tanHalf, aspect) {
-  const f = 1 / tanHalf;
-  return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, 0, -1, 0, 0, NEAR, 0]);
-}
+// Reversed, infinite projection: depth = NEAR / distance.
+const projection = new Float32Array(16);
+projection[11] = -1;
+projection[14] = NEAR;
+const view = new Float32Array(16);
 
 // Camera pose as the original applies it: rotation order YXZ with (pitch, -yaw, -roll)
-function viewMatrix(eye, yaw, pitch, roll) {
+function viewProjection({eye, yaw, pitch, roll}, tanHalf, aspect, out) {
   const a = Math.cos(pitch), b = Math.sin(pitch), c = Math.cos(-yaw), d = Math.sin(-yaw), e = Math.cos(-roll), f = Math.sin(-roll);
   const right = [c * e + d * f * b, a * f, c * f * b - d * e];
   const up = [d * e * b - c * f, a * e, d * f + c * e * b];
   const back = [a * d, -b, a * c];
-  return {
-    forward: vec3.scale(back, -1),
-    matrix: new Float32Array([
-      right[0], up[0], back[0], 0,
-      right[1], up[1], back[1], 0,
-      right[2], up[2], back[2], 0,
-      -vec3.dot(right, eye), -vec3.dot(up, eye), -vec3.dot(back, eye), 1,
-    ]),
-  };
+  view.set([
+    right[0], up[0], back[0], 0,
+    right[1], up[1], back[1], 0,
+    right[2], up[2], back[2], 0,
+    -vec3.dot(right, eye), -vec3.dot(up, eye), -vec3.dot(back, eye), 1,
+  ]);
+  projection[0] = 1 / tanHalf / aspect;
+  projection[5] = 1 / tanHalf;
+  mat4Mul(projection, view, out);
+  return vec3.scale(back, -1);
 }
 
 function projectPoint(m, p) {
   const w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
   return [(m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) / w, (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) / w];
-}
-
-function buildSquareGrid(n) {
-  const vertices = new Float32Array(n * n * 2);
-  const indices = new Uint32Array((n - 1) * (n - 1) * 6);
-  let k = 0;
-  for (let j = 0; j < n; j++) {
-    for (let i = 0; i < n; i++) {
-      vertices.set([(i / (n - 1)) * 2 - 1, (j / (n - 1)) * 2 - 1], (j * n + i) * 2);
-      if (i < n - 1 && j < n - 1) {
-        const a = j * n + i;
-        indices.set([a, a + 1, a + n, a + 1, a + n + 1, a + n], k);
-        k += 6;
-      }
-    }
-  }
-  return { vertices, indices, indexCount: indices.length };
 }
 
 function showFallback(msg) {
@@ -250,9 +217,17 @@ async function init() {
       maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 256 * 1024 * 1024),
     },
   });
-  device.addEventListener("uncapturederror", (ev) => {
-    console.error("WebGPU uncaptured error:", ev.error?.message || ev.error);
-  });
+  let failed = false;
+  function stop(message) {
+    if (failed) return;
+    failed = true;
+    showFallback(message);
+  }
+  device.lost.then(() => stop("GPU connection lost. Reload to resume."));
+  device.onuncapturederror = (ev) => {
+    console.error(ev.error);
+    stop(ev.error.message);
+  };
 
   const canvas = document.getElementById("gpu-canvas");
   const context = canvas.getContext("webgpu");
@@ -293,7 +268,7 @@ async function init() {
         if (line <= n) break;
         line -= n;
       }
-      console.error(`shaders/${file}.wgsl:${line}: ${m.message}`);
+      throw Error(`shaders/${file}.wgsl:${line}: ${m.message}`);
     }
     return module;
   }
@@ -339,8 +314,12 @@ async function init() {
   const sceneBuf = sceneBuffer(), mirrorBuf = sceneBuffer();
   const swash = buildSwash();
   const swashBuf = bufferFrom(swash(0), STORAGE);
-  const simBuf = device.createBuffer({ size: 160, usage: UNIFORM | COPY_DST });
-  const filmBuf = device.createBuffer({ size: filmDim * 4, usage: UNIFORM | COPY_DST });
+  // Separate aligned slots keep the dust substeps independent within one submission.
+  const simData = new Float32Array(40 + filmDim);
+  const film = simData.subarray(40);
+  const alignment = device.limits.minUniformBufferOffsetAlignment;
+  const stride = Math.ceil(simData.byteLength / alignment) * alignment;
+  const simBuf = device.createBuffer({ size: stride * Math.ceil(DUST_LIFE / SIM_STEP), usage: UNIFORM | COPY_DST });
 
   const ATTACH = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
   const UPLOAD = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
@@ -396,6 +375,7 @@ async function init() {
     pass.draw(3);
     pass.end();
     device.queue.submit([enc.finish()]);
+    sizeBuf.destroy();
   }
 
   const HERO_MIPS = 12;
@@ -432,19 +412,19 @@ async function init() {
     device.queue.submit([enc.finish()]);
   }
   await device.queue.onSubmittedWorkDone();
+  coastBuf.destroy();
   for (const t of [groundTex, linesTex, formTex]) t.texture.destroy();
 
   // ---------- dust simulation ----------
   const COMPUTE = GPUShaderStage.COMPUTE;
   const simLayout = device.createBindGroupLayout({
     entries: [
-      { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+      { binding: 0, visibility: COMPUTE, buffer: { type: "uniform", hasDynamicOffset: true } },
       { binding: 1, visibility: COMPUTE, buffer: { type: "storage" } },
       { binding: 2, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
       { binding: 3, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
       { binding: 4, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
       { binding: 5, visibility: COMPUTE, buffer: { type: "uniform" } },
-      { binding: 6, visibility: COMPUTE, buffer: { type: "uniform" } },
       { binding: 7, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
       { binding: 8, visibility: COMPUTE, sampler: { type: "filtering" } },
       { binding: 9, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
@@ -459,13 +439,12 @@ async function init() {
   const simGroup = device.createBindGroup({
     layout: simLayout,
     entries: [
-      { binding: 0, resource: { buffer: simBuf } },
+      { binding: 0, resource: { buffer: simBuf, size: simData.byteLength } },
       { binding: 1, resource: { buffer: particleBuf } },
       { binding: 2, resource: { buffer: gustBuf } },
       { binding: 3, resource: { buffer: gustOfBuf } },
       { binding: 4, resource: macroTex.view },
       { binding: 5, resource: { buffer: weightsBuf } },
-      { binding: 6, resource: { buffer: filmBuf } },
       { binding: 7, resource: curlTex.createView() },
       { binding: 8, resource: windSampler },
       { binding: 9, resource: pmTex.view },
@@ -476,7 +455,9 @@ async function init() {
   // ---------- resources every lit pass shares ----------
   const volumes = VOLUMES.map((v) => {
     const w = v.n[0] * v.tiles, h = v.n[1] * Math.ceil(v.n[2] / v.tiles);
-    return { ...v, raw: makeTexture(w, h, "r16float"), sum: makeTexture(w, h, "r16float") };
+    // Four consecutive prefix sums share one texel, preserving the R16 atlas footprint.
+    const sum = makeTexture(w / 4, h, "rgba16float", GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING);
+    return { ...v, raw: makeTexture(w, h, "r16float"), sum };
   });
 
   const VF = GPUShaderStage.VERTEX | FRAG;
@@ -541,10 +522,10 @@ async function init() {
     vb: bufferFrom(geo.vertices, VERTEX),
     ib: geo.indices ? bufferFrom(geo.indices, INDEX) : null,
   });
-  const groundGeo = mesh(buildPolarGrid(640, 448));
-  const coastGeo = mesh(buildPolarGrid(180, 192));
-  const silhouetteGeo = mesh(buildSquareGrid(48));
-  const stackGeo = mesh(buildSquareGrid(96));
+  const groundGeo = mesh(buildGrid(640, 448));
+  const coastGeo = mesh(buildGrid(180, 192));
+  const silhouetteGeo = mesh(buildGrid(48, 48, -1));
+  const stackGeo = mesh(buildGrid(96, 96, -1));
   const arrowGeo = mesh(buildArrowHeadMesh());
   const trailGeo = mesh(buildTrailGeometry(120, 24));
   const threadsGeo = mesh(buildThreadsGeometry(300));
@@ -682,7 +663,10 @@ async function init() {
       fragment: { module: postMod, entryPoint, targets: [{ format: targetFormat, blend }] },
       primitive: { topology: "triangle-list" },
     });
-  const sumPipe = postPipe("fs_volAcc", "r16float");
+  const sumPipe = device.createComputePipeline({
+    layout: "auto",
+    compute: { module: postMod, entryPoint: "accumulate" },
+  });
   const motionPipe = postPipe("fs_motion", "rgba16float");
   const dofPipe = postPipe("fs_dof", "rgba16float");
   const dustOverPipe = postPipe("fs_dust", "rgba16float");
@@ -713,7 +697,16 @@ async function init() {
       ],
     });
   for (const v of volumes) {
-    v.sumGroup = postGroup([v.raw], null, postParams([v.n[0], v.n[1], v.n[2], v.tiles, v.raw.width, v.raw.height]));
+    const params = postParams([...v.n, v.tiles, v.raw.width, v.raw.height]);
+    v.sumGroup = device.createBindGroup({
+      layout: sumPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: linearSamp },
+        { binding: 1, resource: v.raw.view },
+        { binding: 7, resource: { buffer: params.buffer } },
+        { binding: 9, resource: v.sum.view },
+      ],
+    });
   }
   const motionParams = postParams();
   const dofParams = postParams();
@@ -721,13 +714,14 @@ async function init() {
   const finalParams = postParams();
 
   let width = 0, height = 0;
-  let targets = null;
+  let targets = null, dirty = true;
 
   function allocateTargets() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(devicePixelRatio, 2, device.limits.maxTextureDimension2D / Math.max(canvas.clientWidth, canvas.clientHeight));
     const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
     if (w === width && h === height) return;
+    dirty = true;
     width = w;
     height = h;
     canvas.width = w;
@@ -788,12 +782,10 @@ async function init() {
       final: postGroup([hdrB, bloom[0]], null, finalParams),
     };
   }
-  allocateTargets();
-  window.addEventListener("resize", allocateTargets);
 
   // ---------- scene state ----------
   const state = {
-    playing: true,
+    playing: !matchMedia('(prefers-reduced-motion: reduce)').matches,
     take: 1,
     flowMode: 0,
     neuralLight: true,
@@ -847,19 +839,24 @@ async function init() {
     return lookFrom(eye, vec3.add(P, vec3.scale(T, aim)), fov);
   }
 
-  function viewAt(t) {
+  const currentVP = new Float32Array(16);
+  const inverseVP = sceneData.subarray(16, 32);
+  const previousVP = sceneData.subarray(32, 48);
+  const mirror = sceneData.subarray(136, 152);
+  function viewAt(t, out) {
     const pose = poseAt(t);
     // Preserve enough horizontal field of view for the banked turn on phones.
     const tanHalf = Math.tan(pose.fov / 2) * Math.max(1, 1.25 * height / width);
-    const view = viewMatrix(pose.eye, pose.yaw, pose.pitch, pose.roll);
-    return { pose, tanHalf, forward: view.forward, viewProj: mat4Mul(projection(tanHalf, width / height), view.matrix) };
+    const forward = viewProjection(pose, tanHalf, width / height, out);
+    return { pose, tanHalf, forward };
   }
 
   const phaseAt = (t) => (((t * 0.28) % 1) + 1) % 1;
 
   function writeScene(t, dustStep) {
     const s = path.sOf(t);
-    const now = viewAt(t), before = viewAt(t - SHUTTER);
+    const now = viewAt(t, currentVP);
+    viewAt(t - SHUTTER, previousVP);
     lastView = { eye: now.pose.eye, target: now.pose.target };
     const frame = frameAtPath(path, s - 0.9 * ARROW_H);
     const tip = arrowPoint(s, 0.85, -0.72), body = arrowPoint(s, 0.8, 0.05);
@@ -872,9 +869,8 @@ async function init() {
     );
     const focus = clamp(vec3.len(vec3.sub(arrowPoint(s, 0.8, 0), now.pose.eye)), 2.2, 60);
     const d = sceneData;
-    d.set(now.viewProj, 0);
-    d.set(mat4Invert(now.viewProj), 16);
-    d.set(before.viewProj, 32);
+    d.set(currentVP, 0);
+    mat4Invert(currentVP, inverseVP);
     d.set([...now.pose.eye, t], 48);
     d.set([...frame.P, phaseAt(t)], 52);
     d.set([...frame.T, dustStep], 56);
@@ -892,9 +888,8 @@ async function init() {
     // Reflect the camera about the local water film. Overscan keeps the
     // reflection in frame when the waves bend it in from beyond the screen.
     const plane = clamp(frame.ground, SEAY, SEAY + 1);
-    const mirror = mat4Mul(now.viewProj, [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 2 * plane, 0, 1]);
+    mat4Mul(currentVP, [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 2 * plane, 0, 1], mirror);
     for (let i = 0; i < 16; i++) if (i % 4 < 2) mirror[i] *= 0.8;
-    d.set(mirror, 136);
     d.set([path.worldTime(t) - path.worldTime(t - SHUTTER), 0, FOOT, s >= spray.start ? spray.mist : 0], 152);
     device.queue.writeBuffer(sceneBuf, 0, d);
     device.queue.writeBuffer(swashBuf, 0, swash(path.worldTime(t)));
@@ -906,8 +901,8 @@ async function init() {
     d[85] /= 0.8;
     device.queue.writeBuffer(mirrorBuf, 0, d);
 
-    const a1 = projectPoint(now.viewProj, body);
-    const a0 = projectPoint(before.viewProj, arrowPoint(path.sOf(t - SHUTTER), 0.8, 0.05));
+    const a1 = projectPoint(currentVP, body);
+    const a0 = projectPoint(previousVP, arrowPoint(path.sOf(t - SHUTTER), 0.8, 0.05));
     return { focus, aspect, arrowMove: [(a1[0] - a0[0]) * 0.5, (a0[1] - a1[1]) * 0.5] };
   }
 
@@ -930,12 +925,11 @@ async function init() {
   const [airStart, airEnd] = meta.time_range;
   const airPhase = (dustT) => 0.5 * clamp((dustT - airStart) / (airEnd - airStart), 0, 1);
 
-  const simData = new Float32Array(40);
   simData.set([...meta.coords.center, meta.coords.side_k], 24);
   simData.set([...meta.coords.half, meta.coords.ahead_k], 28);
   simData.set(meta.box_org, 32);
   simData.set(meta.box_size, 36);
-  function stepDust(t0, t1) {
+  function stepDust(enc, offset, t0, t1) {
     const { start, end } = dust.active(t1, DUST_LIFE);
     if (start === end) return;
     const at = arrowAtDust(t1);
@@ -947,21 +941,19 @@ async function init() {
     simData.set([...frame.U, state.flowMode], 12);
     simData.set([end, clamp(speed / 26, 0.3, 1), start, 0], 16);
     simData.set([at.s, path.step, 0, 0], 20);
-    device.queue.writeBuffer(simBuf, 0, simData);
-    device.queue.writeBuffer(filmBuf, 0, computeFilmUniform(wt, bt, filmDim, airPhase(t1)));
-    const enc = device.createCommandEncoder();
+    computeFilmUniform(wt, bt, film, airPhase(t1));
+    device.queue.writeBuffer(simBuf, offset, simData);
     const pass = enc.beginComputePass();
     pass.setPipeline(stepPipe);
-    pass.setBindGroup(0, simGroup);
+    pass.setBindGroup(0, simGroup, [offset]);
     pass.dispatchWorkgroups(Math.ceil((end - start) / 256));
     pass.end();
-    device.queue.submit([enc.finish()]);
   }
 
   // Grains keep no history beyond their position, so any moment of the take can be reached by replaying
   // the last few seconds of the dust clock: a grain older than that has settled or faded.
   let dustClock = null;
-  function advanceDust(target, replayStep) {
+  function advanceDust(enc, target, replayStep) {
     let from = dustClock, t0 = dustClock, step = SIM_STEP;
     if (from === null || target < from - 1e-6 || target - from > DUST_LIFE) {
       from = Math.max(DUST_T0 - 0.5, target - DUST_LIFE);
@@ -974,7 +966,7 @@ async function init() {
     const n = Math.ceil(span / step);
     for (let i = 1; i <= n; i++) {
       const t1 = from + (span * i) / n;
-      stepDust(t0, t1);
+      stepDust(enc, (i - 1) * stride, t0, t1);
       t0 = t1;
     }
     return span;
@@ -1067,13 +1059,13 @@ async function init() {
 
   let frameNo = 0;
   function drawFrame(t, replayStep) {
-    const lens = writeScene(t, advanceDust(path.dustTime(t), replayStep));
+    const enc = device.createCommandEncoder();
+    const lens = writeScene(t, advanceDust(enc, path.dustTime(t), replayStep));
     motionParams.set([lens.arrowMove[0], lens.arrowMove[1], frameNo]);
     dofParams.set([lens.focus, lens.aspect, 0.045, 0.0075, frameNo * 2.4]);
     finalParams.set([lens.aspect, frameNo, 1.10, 0.62, 0.45, 1.0, 0.022, 1.0]);
 
     const g = targets;
-    const enc = device.createCommandEncoder();
 
     const airborne = dust.active(path.dustTime(t), DUST_LIFE);
     const visible = dust.active(path.dustTime(t), 4.7);
@@ -1085,7 +1077,13 @@ async function init() {
       drawSand(pass, airborne, VOL_EVERY);
       pass.end();
     }
-    for (const v of volumes) fullscreen(enc, v.sum.view, sumPipe, v.sumGroup);
+    const sums = enc.beginComputePass();
+    sums.setPipeline(sumPipe);
+    for (const v of volumes) {
+      sums.setBindGroup(0, v.sumGroup);
+      sums.dispatchWorkgroups(Math.ceil(v.n[0] / 8), Math.ceil(v.n[1] / 8));
+    }
+    sums.end();
 
     const spraying = path.sOf(t) >= spray.start;
     if (spraying) {
@@ -1116,23 +1114,18 @@ async function init() {
     drawArrow(scene);
     scene.end();
 
-    const grains = enc.beginRenderPass({ colorAttachments: [cleared(g.grainLight), cleared(g.grainDepth)] });
-    grains.setPipeline(grainPipe);
-    grains.setBindGroup(0, litGroup);
-    grains.setBindGroup(1, g.depthGroup);
-    grains.setBindGroup(2, lightGroup);
-    grains.setIndexBuffer(quadIB, "uint32");
-    drawSand(grains, visible);
-    grains.end();
-
-    const mist = enc.beginRenderPass({ colorAttachments: [cleared(g.mistLight), cleared(g.mistDepth)] });
-    mist.setPipeline(mistPipe);
-    mist.setBindGroup(0, litGroup);
-    mist.setBindGroup(1, g.depthGroup);
-    mist.setBindGroup(2, lightGroup);
-    mist.setIndexBuffer(quadIB, "uint32");
-    drawSand(mist, airborne, MIST_EVERY);
-    mist.end();
+    function drawDust(pipe, light, depth, range, stride) {
+      const pass = enc.beginRenderPass({ colorAttachments: [cleared(light), cleared(depth)] });
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, litGroup);
+      pass.setBindGroup(1, g.depthGroup);
+      pass.setBindGroup(2, lightGroup);
+      pass.setIndexBuffer(quadIB, "uint32");
+      drawSand(pass, range, stride);
+      pass.end();
+    }
+    drawDust(grainPipe, g.grainLight, g.grainDepth, visible, 1);
+    drawDust(mistPipe, g.mistLight, g.mistDepth, airborne, MIST_EVERY);
 
     fullscreen(enc, g.hdrB.view, motionPipe, g.motion);
     fullscreen(enc, g.hdrA.view, dofPipe, g.dof);
@@ -1163,6 +1156,7 @@ async function init() {
   const speedVal = document.getElementById("speed-value");
 
   function syncUI() {
+    dirty = true;
     btnPlay.textContent = state.playing ? "Pause" : "Play";
     btnPlay.setAttribute("aria-pressed", String(!state.playing));
     for (const b of takeBtns) b.classList.toggle("active", !state.freeCam && Number(b.dataset.take) === state.take);
@@ -1182,6 +1176,7 @@ async function init() {
   }
 
   function enterFreeCam() {
+    dirty = true;
     if (state.freeCam) return;
     const off = vec3.sub(lastView.eye, lastView.target);
     state.orbitDist = Math.max(vec3.len(off), 0.1);
@@ -1199,19 +1194,21 @@ async function init() {
   btnAnalytic.addEventListener("click", () => { state.flowMode = 1; syncUI(); });
   speedSlider.addEventListener("input", () => { state.timeScale = parseFloat(speedSlider.value); syncUI(); });
 
-  let dragging = false, lastX = 0, lastY = 0;
-  canvas.addEventListener("pointerdown", (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture(e.pointerId); });
-  canvas.addEventListener("pointermove", (e) => {
-    if (!dragging) return;
-    const dx = e.clientX - lastX, dy = e.clientY - lastY;
-    lastX = e.clientX; lastY = e.clientY;
+  let lastX, lastY;
+  canvas.onpointerdown = (e) => {
+    if (!e.isPrimary) return;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  };
+  canvas.onpointermove = (e) => {
+    if (!e.isPrimary || !canvas.hasPointerCapture(e.pointerId)) return;
     enterFreeCam();
-    state.orbitYaw -= dx * 0.0055;
-    state.orbitPitch = clamp(state.orbitPitch + dy * 0.0045, -0.35, 1.25);
-  });
-  const endDrag = () => { dragging = false; };
-  canvas.addEventListener("pointerup", endDrag);
-  canvas.addEventListener("pointercancel", endDrag);
+    state.orbitYaw -= (e.clientX - lastX) * 0.0055;
+    state.orbitPitch = clamp(state.orbitPitch + (e.clientY - lastY) * 0.0045, -0.35, 1.25);
+    lastX = e.clientX;
+    lastY = e.clientY;
+  };
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     enterFreeCam();
@@ -1220,11 +1217,12 @@ async function init() {
 
   const keysHeld = new Set();
   window.addEventListener("keydown", (e) => {
-    if (e.code === "Space" && e.target instanceof HTMLButtonElement) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || (e.code === "Space" && e.target instanceof HTMLButtonElement)) return;
     if (e.code === "Space") { e.preventDefault(); state.playing = !state.playing; syncUI(); }
     if (e.key >= "1" && e.key <= "4") setTake(Number(e.key));
-    keysHeld.add(e.code);
+    if (FLY[e.code]) keysHeld.add(e.code);
   });
+  window.addEventListener("blur", () => keysHeld.clear());
   window.addEventListener("keyup", (e) => keysHeld.delete(e.code));
 
   const FLY = { KeyW: [1, 0, 0], KeyS: [-1, 0, 0], KeyD: [0, 1, 0], KeyA: [0, -1, 0], KeyE: [0, 0, 1], KeyQ: [0, 0, -1] };
@@ -1246,22 +1244,27 @@ async function init() {
   const frameTimes = [];
 
   function renderFrame(now) {
-    if (state.manualDrive) return;
+    if (state.manualDrive || failed) return;
+    if (document.hidden) return requestAnimationFrame(renderFrame);
     const rawDt = clamp((now - lastNow) * 0.001, 0.001, 0.05);
     lastNow = now;
+    allocateTargets();
+    if (!state.playing && !dirty && !keysHeld.size) return requestAnimationFrame(renderFrame);
     frameTimes.push(rawDt * 1000);
     if (frameTimes.length > 60) frameTimes.shift();
     fpsSmooth = fpsSmooth * 0.9 + (1 / rawDt) * 0.1;
 
     if (state.playing) state.time += rawDt * state.timeScale;
     if (state.time >= path.duration) state.time %= path.duration;
-    fly(rawDt);
+    if (keysHeld.size) fly(rawDt);
     drawFrame(state.time, SIM_STEP * 2.5);
+    dirty = false;
     frameCount++;
     requestAnimationFrame(renderFrame);
   }
 
   async function renderExact(t) {
+    allocateTargets();
     state.time = t;
     frameNo = Math.round(t * 30);
     drawFrame(t, SIM_STEP);

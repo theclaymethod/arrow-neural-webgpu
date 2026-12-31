@@ -148,11 +148,6 @@ fn mapUv(p: vec2<f32>) -> vec2<f32> {
   return (p - MAP_C) / MAP_S + 0.5;
 }
 
-fn inMap(p: vec2<f32>) -> f32 {
-  let e = abs(mapUv(p) - 0.5);
-  return 1.0 - ss(0.47, 0.495, max(e.x, e.y));
-}
-
 // Light of a glowing segment A-B on a surface at P with normal N, integrated analytically
 fn segN(P: vec3<f32>, N: vec3<f32>, A: vec3<f32>, B: vec3<f32>) -> f32 {
   let a = A - P;

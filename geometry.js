@@ -189,11 +189,8 @@ export function frameAtPath(path, s) {
   return { P, T, U, B, S, bank, ground: py0 };
 }
 
-/**
- * Polar ground grid in (angle, radius) parameters; the vertex shader fans it out around the camera,
- * dense underfoot and sparse towards the horizon.
- */
-export function buildPolarGrid(nr = 520, na = 400) {
+// The terrain fans out from radius zero. Stack meshes span [-1, 1] on both axes.
+export function buildGrid(nr, na, minY = 0) {
   const vertices = new Float32Array(nr * na * 2);
   const indices = new Uint32Array((nr - 1) * (na - 1) * 6);
   let ii = 0;
@@ -201,7 +198,7 @@ export function buildPolarGrid(nr = 520, na = 400) {
     for (let i = 0; i < na; i++) {
       const k = (j * na + i) * 2;
       vertices[k] = (i / (na - 1)) * 2 - 1;
-      vertices[k + 1] = j / (nr - 1);
+      vertices[k + 1] = minY + (1 - minY) * j / (nr - 1);
       if (j < nr - 1 && i < na - 1) {
         const a = j * na + i;
         indices[ii++] = a; indices[ii++] = a + 1; indices[ii++] = a + na;
