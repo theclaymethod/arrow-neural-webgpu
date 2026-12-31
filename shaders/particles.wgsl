@@ -8,7 +8,7 @@ struct SimParams {
   arrowFwd: vec4<f32>,   // xyz = T, w = dust clock at the start of this step
   arrowRight: vec4<f32>, // xyz = B, w = dust clock at its end
   arrowUp: vec4<f32>,    // xyz = U, w = flow mode (0 neural, 1 analytic)
-  misc: vec4<f32>,       // grain count, strength of the analytic wake
+  misc: vec4<f32>,       // exclusive end grain, strength of the analytic wake, first grain
   path: vec4<f32>,       // arrow's distance along the path, path step
   netCenter: vec4<f32>,  // centre of the network's input box, w = asinh scale to the side of the path
   netHalf: vec4<f32>,    // its half-size, w = asinh scale along the path
@@ -305,7 +305,7 @@ fn airAt(p: vec3<f32>, gy: f32) -> Air {
 
 @compute @workgroup_size(256)
 fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let id = gid.x;
+  let id = gid.x + u32(SIM.misc.z);
   if (id >= u32(SIM.misc.x)) {
     return;
   }

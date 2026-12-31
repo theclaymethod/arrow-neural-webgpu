@@ -4,7 +4,7 @@
 struct Gust {
   e0: vec4<f32>,  // birth on the dust clock, origin xyz
   e1: vec4<f32>,  // throw direction, speed
-  e2: vec4<f32>,  // jet radius, mass per grain, kind (0 gust, 1 crest at the wingtip, 2 heavy sand, 3 spray), tint
+  e2: vec4<f32>,  // jet radius, mass per grain, kind (0 gust, 1 crest at the wingtip, 2 heavy sand), tint
   e3: vec4<f32>,  // path tangent x and z, spacing of this kind along the path, d birth / d metre
 };
 

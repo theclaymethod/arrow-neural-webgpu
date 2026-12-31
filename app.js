@@ -11,6 +11,7 @@ import {
 } from "./geometry.js";
 import { bakeTerrain, buildSwash, coastLines, SEAY, PM_N, SHORE_N } from "./terrain.js";
 import { planCamera } from "./camera.js";
+import { buildSpray, FOOT, SHEET_COLS } from "./spray.js";
 import { buildDustTable, DUST_T0 } from "./dust.js";
 
 const DEFAULT_PARTICLE_COUNT = 1_048_576;
@@ -269,7 +270,7 @@ async function init() {
     Math.min(4_194_304, parseInt(params.get("particles") || String(DEFAULT_PARTICLE_COUNT), 10) || DEFAULT_PARTICLE_COUNT)
   );
 
-  const SHADERS = ["common", "atmos", "lit", "grains", "field", "scene", "dust", "particles", "curl", "bake", "post"];
+  const SHADERS = ["common", "atmos", "lit", "grains", "field", "scene", "dust", "particles", "curl", "bake", "post", "spray"];
   const [meta, rawInt8Buf, lightWeights, ...sources] = await Promise.all([
     fetch("./assets/flow_meta.json").then((r) => r.json()),
     fetch("./assets/flow_weights_int8.bin").then((r) => r.arrayBuffer()),
@@ -296,13 +297,14 @@ async function init() {
     }
     return module;
   }
-  const [sceneMod, dustMod, simMod, curlMod, bakeMod, postMod] = await Promise.all([
+  const [sceneMod, dustMod, simMod, curlMod, bakeMod, postMod, sprayMod] = await Promise.all([
     shaderModule("common", "atmos", "lit", "scene"),
     shaderModule("common", "atmos", "lit", "grains", "field", "dust"),
     shaderModule("common", "grains", "particles"),
     shaderModule("common", "curl"),
     shaderModule("common", "bake"),
     shaderModule("common", "post"),
+    shaderModule("common", "atmos", "lit", "spray"),
   ]);
 
   const rawF32 = decodeInt8Weights(rawInt8Buf, meta);
@@ -311,7 +313,9 @@ async function init() {
   const path = buildReferencePath();
   const terrain = bakeTerrain(path);
   const camera = planCamera(path, path.sOf, terrain.ground);
-  const dust = buildDustTable(path, terrain.inland, particleCount);
+  const spray = buildSpray(path, terrain.inland, particleCount);
+  const sandCount = particleCount - spray.drops - spray.mist;
+  const dust = buildDustTable(path, terrain.inland, sandCount);
   const coast = coastLines();
 
   const { STORAGE, UNIFORM, COPY_DST, VERTEX, INDEX } = GPUBufferUsage;
@@ -324,13 +328,13 @@ async function init() {
   coastData.set(coast.shore, 0);
   coastData.set(coast.cliff, coast.shore.length);
 
-  const pathBuf = bufferFrom(path.data, STORAGE);
+  const pathBuf = bufferFrom(spray.data, STORAGE);
   const gustBuf = bufferFrom(dust.events, STORAGE);
   const gustOfBuf = bufferFrom(dust.ids, STORAGE);
   const coastBuf = bufferFrom(coastData, STORAGE);
   const weightsBuf = bufferFrom(spatialUniforms, UNIFORM);
-  const particleBuf = device.createBuffer({ size: particleCount * 16, usage: STORAGE });
-  const sceneData = new Float32Array(152);
+  const particleBuf = device.createBuffer({ size: sandCount * 16, usage: STORAGE });
+  const sceneData = new Float32Array(156);
   const sceneBuffer = () => device.createBuffer({ size: sceneData.byteLength, usage: UNIFORM | COPY_DST });
   const sceneBuf = sceneBuffer(), mirrorBuf = sceneBuffer();
   const swash = buildSwash();
@@ -451,6 +455,7 @@ async function init() {
     layout: device.createPipelineLayout({ bindGroupLayouts: [simLayout] }),
     compute: { module: simMod, entryPoint: "cs_step" },
   });
+  const windSampler = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "repeat", addressModeV: "repeat", addressModeW: "repeat" });
   const simGroup = device.createBindGroup({
     layout: simLayout,
     entries: [
@@ -462,7 +467,7 @@ async function init() {
       { binding: 5, resource: { buffer: weightsBuf } },
       { binding: 6, resource: { buffer: filmBuf } },
       { binding: 7, resource: curlTex.createView() },
-      { binding: 8, resource: device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "repeat", addressModeV: "repeat", addressModeW: "repeat" }) },
+      { binding: 8, resource: windSampler },
       { binding: 9, resource: pmTex.view },
       { binding: 10, resource: { buffer: pathBuf } },
     ],
@@ -517,7 +522,7 @@ async function init() {
     ],
   });
   const litGroup = litBindings(sceneBuf), mirrorGroup = litBindings(mirrorBuf);
-  const waterLayout = device.createBindGroupLayout({ entries: [sampled(0), sampled(1), stored(2)] });
+  const waterLayout = device.createBindGroupLayout({ entries: [sampled(0), sampled(1), stored(2), sampled(3)] });
   const waterPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [litLayout, waterLayout] });
   const litPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [litLayout] });
   const depthLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: VF, texture: { sampleType: "depth" } }] });
@@ -591,6 +596,43 @@ async function init() {
     GLOW,
     premultiplied
   );
+
+  // Resolve the sheet against the focused scene, then add drops with their
+  // own shutter footprints. The mirror draws the same geometry before water.
+  const sheetIB = bufferFrom(spray.indices, INDEX);
+  const dropBuf = device.createBuffer({ size: spray.drops * 32, usage: STORAGE });
+  const sprayStep = device.createComputePipeline({
+    layout: "auto", compute: { module: sprayMod, entryPoint: "cs_spray" },
+  });
+  const windBindings = [
+    { binding: 1, resource: curlTex.createView() },
+    { binding: 2, resource: windSampler },
+  ];
+  const sprayInputs = device.createBindGroup({
+    layout: sprayStep.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: sceneBuf } },
+      { binding: 1, resource: { buffer: pathBuf } },
+      { binding: 15, resource: { buffer: dropBuf } },
+    ],
+  });
+  const sprayWind = device.createBindGroup({ layout: sprayStep.getBindGroupLayout(1), entries: windBindings });
+  const sprayLayout = device.createBindGroupLayout({ entries: [
+    sampled(0),
+    { binding: 1, visibility: VF, texture: { viewDimension: "3d" } },
+    { binding: 2, visibility: VF, sampler: { type: "filtering" } },
+    stored(3),
+  ] });
+  const sprayPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [litLayout, sprayLayout] });
+  const sprayPipe = (name, constants = {}) => device.createRenderPipeline({
+    layout: sprayPipeLayout,
+    vertex: { module: sprayMod, entryPoint: "vs_" + name, constants },
+    fragment: { module: sprayMod, entryPoint: "fs_" + name, targets: [{ format: "rgba16float", blend: premultiplied }] },
+    depthStencil: { format: "depth32float", ...GLOW },
+  });
+  const sheetPipe = sprayPipe("sheet", { COLS: SHEET_COLS });
+  const dropPipe = sprayPipe("drop");
+  const spumePipe = sprayPipe("spume");
 
   // ---------- dust pipelines ----------
   const dustPipe = (vertex, fragment) =>
@@ -710,6 +752,7 @@ async function init() {
     const depth = make(w, h, "depth32float");
     const coast = make(w >> 1, h >> 1, "rgba16float");
     const reflection = make(w >> 1, h >> 1, "rgba16float");
+    const sprayMirror = make(w >> 1, h >> 1, "rgba16float");
     const mirrorDepth = make(w >> 1, h >> 1, "depth32float");
     const grainLight = make(w, h, "rgba16float"), grainDepth = make(w, h, "r16float");
     const mistLight = make(w >> 2, h >> 2, "rgba16float"), mistDepth = make(w >> 2, h >> 2, "r16float");
@@ -719,12 +762,15 @@ async function init() {
       textures,
       params: bloomParams,
       hdrA, hdrB, depth, grainLight, grainDepth, mistLight, mistDepth, bloom,
-      coast, reflection, mirrorDepth,
+      coast, reflection, sprayMirror, mirrorDepth,
+      sprayGroup: device.createBindGroup({ layout: sprayLayout, entries: [
+        { binding: 0, resource: hdrA.view }, ...windBindings, { binding: 3, resource: { buffer: dropBuf } },
+      ] }),
       waterGroup: device.createBindGroup({
         layout: waterLayout,
         entries: [
           { binding: 0, resource: coast.view }, { binding: 1, resource: reflection.view },
-          { binding: 2, resource: { buffer: swashBuf } },
+          { binding: 2, resource: { buffer: swashBuf } }, { binding: 3, resource: sprayMirror.view },
         ],
       }),
       depthGroup: device.createBindGroup({ layout: depthLayout, entries: [{ binding: 0, resource: depth.view }] }),
@@ -849,9 +895,11 @@ async function init() {
     const mirror = mat4Mul(now.viewProj, [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 2 * plane, 0, 1]);
     for (let i = 0; i < 16; i++) if (i % 4 < 2) mirror[i] *= 0.8;
     d.set(mirror, 136);
+    d.set([path.worldTime(t) - path.worldTime(t - SHUTTER), 0, FOOT, s >= spray.start ? spray.mist : 0], 152);
     device.queue.writeBuffer(sceneBuf, 0, d);
     device.queue.writeBuffer(swashBuf, 0, swash(path.worldTime(t)));
     d.set(mirror, 0);
+    d[153] = 1;
     d[49] = 2 * plane - d[49];
     d[68] = targets.reflection.width;
     d[69] = targets.reflection.height;
@@ -887,8 +935,9 @@ async function init() {
   simData.set([...meta.coords.half, meta.coords.ahead_k], 28);
   simData.set(meta.box_org, 32);
   simData.set(meta.box_size, 36);
-  const workgroups = Math.ceil(particleCount / 256);
   function stepDust(t0, t1) {
+    const { start, end } = dust.active(t1, DUST_LIFE);
+    if (start === end) return;
     const at = arrowAtDust(t1);
     const frame = frameAtPath(path, at.s - 0.9 * ARROW_H);
     const speed = (arrowAtDust(t1 + 0.02).s - arrowAtDust(t1 - 0.02).s) / 0.04;
@@ -896,7 +945,7 @@ async function init() {
     simData.set([...frame.T, t0], 4);
     simData.set([...frame.B, t1], 8);
     simData.set([...frame.U, state.flowMode], 12);
-    simData.set([particleCount, clamp(speed / 26, 0.3, 1), 0, 0], 16);
+    simData.set([end, clamp(speed / 26, 0.3, 1), start, 0], 16);
     simData.set([at.s, path.step, 0, 0], 20);
     device.queue.writeBuffer(simBuf, 0, simData);
     device.queue.writeBuffer(filmBuf, 0, computeFilmUniform(wt, bt, filmDim, airPhase(t1)));
@@ -904,7 +953,7 @@ async function init() {
     const pass = enc.beginComputePass();
     pass.setPipeline(stepPipe);
     pass.setBindGroup(0, simGroup);
-    pass.dispatchWorkgroups(workgroups);
+    pass.dispatchWorkgroups(Math.ceil((end - start) / 256));
     pass.end();
     device.queue.submit([enc.finish()]);
   }
@@ -957,7 +1006,26 @@ async function init() {
     scene.drawIndexed(threadsGeo.indexCount, threadsGeo.instanceCount);
   }
 
-  function drawReflections(enc, g) {
+  function drawSpray(pass, g, mirror) {
+    pass.setBindGroup(0, mirror ? mirrorGroup : litGroup);
+    pass.setBindGroup(1, g.sprayGroup);
+    pass.setPipeline(sheetPipe);
+    pass.setIndexBuffer(sheetIB, "uint16");
+    pass.drawIndexed(spray.indices.length, 2);
+    pass.setIndexBuffer(quadIB, "uint32");
+    pass.setPipeline(spumePipe);
+    pass.drawIndexed(6, spray.mist);
+    pass.setPipeline(dropPipe);
+    pass.drawIndexed(6, mirror ? Math.round(spray.drops * 0.22) : spray.drops);
+  }
+
+  function drawSand(pass, range, stride = 1) {
+    const start = Math.floor(range.start / stride);
+    const end = Math.min(Math.floor(sandCount / stride), Math.ceil(range.end / stride));
+    if (end > start) pass.drawIndexed(6, end - start, 0, 0, start);
+  }
+
+  function drawReflections(enc, g, spraying, grains) {
     const beginMirror = (target) => {
       const pass = enc.beginRenderPass({
         colorAttachments: [cleared(target)],
@@ -985,8 +1053,16 @@ async function init() {
     glow.setBindGroup(1, g.depthGroup);
     glow.setBindGroup(2, lightGroup);
     glow.setIndexBuffer(quadIB, "uint32");
-    glow.drawIndexed(6, Math.floor(particleCount / 8));
+    drawSand(glow, grains, 8);
     glow.end();
+
+    // The spray is close to the film. Resolve it separately so its short
+    // reflection can occlude the ribbon and sky behind it.
+    if (spraying) {
+      const reflected = beginMirror(g.sprayMirror);
+      drawSpray(reflected, g, true);
+      reflected.end();
+    }
   }
 
   let frameNo = 0;
@@ -999,17 +1075,28 @@ async function init() {
     const g = targets;
     const enc = device.createCommandEncoder();
 
+    const airborne = dust.active(path.dustTime(t), DUST_LIFE);
+    const visible = dust.active(path.dustTime(t), 4.7);
     for (const v of volumes) {
       const pass = enc.beginRenderPass({ colorAttachments: [cleared(v.raw)] });
       pass.setPipeline(v.splat);
       pass.setBindGroup(0, litGroup);
       pass.setIndexBuffer(quadIB, "uint32");
-      pass.drawIndexed(6, Math.floor(particleCount / VOL_EVERY));
+      drawSand(pass, airborne, VOL_EVERY);
       pass.end();
     }
     for (const v of volumes) fullscreen(enc, v.sum.view, sumPipe, v.sumGroup);
 
-    drawReflections(enc, g);
+    const spraying = path.sOf(t) >= spray.start;
+    if (spraying) {
+      const pass = enc.beginComputePass();
+      pass.setPipeline(sprayStep);
+      pass.setBindGroup(0, sprayInputs);
+      pass.setBindGroup(1, sprayWind);
+      pass.dispatchWorkgroups(Math.ceil(spray.drops / 128));
+      pass.end();
+    }
+    drawReflections(enc, g, spraying, visible);
     const scene = enc.beginRenderPass({
       colorAttachments: [cleared(g.hdrA)],
       depthStencilAttachment: { view: g.depth.view, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 0.0 },
@@ -1035,7 +1122,7 @@ async function init() {
     grains.setBindGroup(1, g.depthGroup);
     grains.setBindGroup(2, lightGroup);
     grains.setIndexBuffer(quadIB, "uint32");
-    grains.drawIndexed(6, particleCount);
+    drawSand(grains, visible);
     grains.end();
 
     const mist = enc.beginRenderPass({ colorAttachments: [cleared(g.mistLight), cleared(g.mistDepth)] });
@@ -1044,12 +1131,20 @@ async function init() {
     mist.setBindGroup(1, g.depthGroup);
     mist.setBindGroup(2, lightGroup);
     mist.setIndexBuffer(quadIB, "uint32");
-    mist.drawIndexed(6, Math.floor(particleCount / MIST_EVERY));
+    drawSand(mist, airborne, MIST_EVERY);
     mist.end();
 
     fullscreen(enc, g.hdrB.view, motionPipe, g.motion);
     fullscreen(enc, g.hdrA.view, dofPipe, g.dof);
     fullscreen(enc, g.hdrB.view, dustOverPipe, g.dustOver);
+    if (spraying) {
+      const water = enc.beginRenderPass({
+        colorAttachments: [{ view: g.hdrB.view, loadOp: "load", storeOp: "store" }],
+        depthStencilAttachment: { view: g.depth.view, depthLoadOp: "load", depthStoreOp: "discard" },
+      });
+      drawSpray(water, g, false);
+      water.end();
+    }
     g.bloom.forEach((level, i) => fullscreen(enc, level.view, downPipe, g.down[i]));
     for (let i = BLOOM_LEVELS - 2; i >= 0; i--) fullscreen(enc, g.bloom[i].view, upPipe, g.up[i], "load");
     fullscreen(enc, context.getCurrentTexture().createView(), finalPipe, g.final);

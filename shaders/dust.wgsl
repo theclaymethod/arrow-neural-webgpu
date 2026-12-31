@@ -92,7 +92,6 @@ fn albP(a: f32, kind: f32, tint: f32, r6: f32, r7: f32, p: vec3<f32>) -> vec3<f3
   if (kind > 1.5) {
     c = mix(0.022, 0.060, r7 * r7) * vec3<f32>(1.03, 1.0, 0.94);
   }
-  if (kind > 2.5) { return vec3f(0.31, 0.33, 0.34); }
   let d = length(U.tip.xyz - p);
   let fresh = mix(0.62, 1.0, ss(0.02, 0.40, a)) * (1.0 - ss(0.7, 3.4, a)) / (1.0 + d * d * 0.012)
     * mix(0.30, 1.0, ss(42.0, 13.0, length(p - U.camPos.xyz))) * mix(0.72, 1.15, tint);
@@ -147,7 +146,6 @@ fn vs_dust(@builtin(vertex_index) vid: u32, @builtin(instance_index) id: u32) ->
   let st = particles[id];
   let p = st.xyz;
   let kind = g.e2.z;
-  if (kind > 2.5 && (st.w > 0.5 || a > 1.0)) { return culled(); }
   let c = U.viewProj * vec4<f32>(p, 1.0);
   let z = c.w;
   if (z < 0.35) {
@@ -169,12 +167,6 @@ fn vs_dust(@builtin(vertex_index) vid: u32, @builtin(instance_index) id: u32) ->
   if (grit) {
     ms = select(0.075, 0.75, kind > 1.5) * (1.0 - old);
     rw = 0.0035 + 0.006 * r5 * r5 * r5;
-  }
-  if (kind > 2.5) {
-    // Fine spray scatters across a soft footprint between the bright drops.
-    let fast = ss(7.0, 30.0, U.lens.w);
-    rw = select(0.006 + 0.012 * r5, 0.020 + 0.12 * r5 * sqrt(a), r6 < 0.55 + 0.29 * fast);
-    ms = 1.0 - ss(0.35, 1.0, a);
   }
   let mk = massP(a, p, g, id, strandOf(id, gi), dustT) * ms * DUST;
   if (mk <= 0.0) {
@@ -199,9 +191,7 @@ fn vs_dust(@builtin(vertex_index) vid: u32, @builtin(instance_index) id: u32) ->
     return culled();
   }
   var tau = mk * vis * select(1.0, 1.5, kind > 1.5) * (1.0 - ss(2.4, 4.6, a)) * ppm * ppm * 0.954930 / (R * R);
-  if (kind > 2.5) {
-    tau = min(tau * 1.8, mix(0.10, 0.62, ss(7.0, 30.0, U.lens.w)));
-  } else if (!grit) {
+  if (!grit) {
     tau = min(tau, 0.16);
   }
   if (st.w > 0.5) {
@@ -236,7 +226,7 @@ fn vs_plume(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
   let gi = gustOf[id];
   let g = gusts[gi];
   let a = U.body.w - birthOf(id, g);
-  if (a < 0.0 || a > 4.6 || (g.e2.z > 2.5 && a > 1.0)) { return culled(); }
+  if (a < 0.0 || a > 4.6) { return culled(); }
   let st = particles[id];
   let p = st.xyz;
   let c = U.viewProj * vec4f(p, 1.0);

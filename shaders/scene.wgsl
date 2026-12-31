@@ -30,9 +30,10 @@ fn skyAt(d: vec3<f32>) -> vec3<f32> {
 
 @group(1) @binding(0) var coastMirror: texture_2d<f32>;
 @group(1) @binding(1) var glowMirror: texture_2d<f32>;
-@group(1) @binding(2) var<storage, read> wash: array<vec2f>;
+@group(1) @binding(2) var<storage, read> wash: array<vec4f>;
+@group(1) @binding(3) var sprayMirror: texture_2d<f32>;
 
-fn swash(along: f32) -> vec2f {
+fn swash(along: f32) -> vec4f {
   let f = clamp((along + 1010.0) / 2.4, 0.0, 510.999);
   let i = u32(f);
   return mix(wash[i], wash[i + 1u], fract(f));
@@ -95,24 +96,71 @@ fn reflectedLight(p: vec3f, V: vec3f, N: vec3f, rough: f32, skyLift: f32) -> vec
     let blur = rough * max(travel, 0.35) / max(dist + travel, 0.5);
     let glow = filteredMirror(glowMirror, uv, pixel * vec2f(0.70, 1.15) * blur);
     light += max(glow.rgb, ribbonLight(p, R, rough)) * ss(75.0, 50.0, separation);
+    if (U.spray.w > 0.0) {
+      // Most of the sheet is just above the film. Use a short offset
+      // for the rippled contact reflection, even far behind the arrow.
+      let local = mirrorUV(U.mirrorVP * vec4f(p + R * min(travel, 0.48), 1.0));
+      let spray = textureSampleLevel(sprayMirror, samp, local, 0.0);
+      let strength = ss(75.0, 50.0, separation) * ss(0.5, 0.46, max(abs(local.x-0.5), abs(local.y-0.5)));
+      light += (spray.rgb - light * spray.a) * strength;
+    }
   }
   return light;
 }
 
+// A sparse field of impacts anchored to the beach. The wingtip crossing
+// starts their clock. Fade the short waves before they alias at a distance.
+fn impactRipples(path: vec2f, behind: f32, foot: f32) -> vec2f {
+  if (behind < 1.2 || behind > 26.0 || abs(path.y) > 2.6 + 0.1*behind || foot >= 0.035) { return vec2f(0); }
+  let tile = vec2i(floor(path / 0.21));
+  var slope = vec2f(0);
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let cell = tile + vec2i(x,y);
+      let age = (behind - 1.4 - 9.0*h1(vec3i(cell,923))) / 26.0;
+      if (age <= 0.0 || age > 0.42) { continue; }
+      let center = (vec2f(cell) + 0.5 + (h2(vec3i(cell,921)) - 0.5)*0.8) * 0.21;
+      let delta = path - center;
+      let radius = max(length(delta),0.001);
+      let g = radius - 0.012 - 0.36*age;
+      slope += delta/radius * (cos(g*230.0)*exp(-g*g*2600.0-age*7.0));
+    }
+  }
+  return slope * 0.34 * ss(0.035,0.008,foot);
+}
+
 // Disturb only the strip of water already crossed by the lower wingtip.
-fn wake(p: vec2f) -> vec3f {
+fn wake(p: vec2f, foot: f32) -> vec3f {
   let uv = mapUv(p);
   if (any(abs(uv - 0.5) > vec2f(0.49))) { return vec3f(0.0); }
   let m = bilin(pmTex, uv);
-  let x = U.viewport.z - m.x - 1.25;
+  let x = U.viewport.z - m.x - U.spray.z;
   let y = abs(m.y);
-  if (x < 0.0 || x > 42.0 || y > 1.5 + 0.22 * x) { return vec3f(0.0); }
-  let arm = 0.26 + 0.17 * x;
-  let crest = exp(-sq((y - arm) / (0.10 + 0.045 * x)));
-  let turbulence = ss(0.0, 0.4, x) * exp(-x / 11.0) * ss(arm + 0.75, arm * 0.55, y);
-  let n = vec2f(gn(m.xy * 7.0 + x * 0.13, 914), gn(m.xy * 8.0 - x * 0.16, 915));
-  let foam = (0.35 + 0.25 * n.y) * (crest + exp(-sq(y / (0.2 + 0.045 * x))));
-  return vec3f(n * 0.22, foam) * turbulence;
+  if (x < -0.3 || x > 70.0 || y > 1.5 + 0.30 * min(x, 18.0)) { return vec3f(0.0); }
+  let age = max(x, 0.0);
+  let side = sign(m.y);
+  let offset = y + (0.03 + 0.030*min(age,12.0))*gn(vec2f(m.x*1.6,side*3.0),911)
+                 + (0.015 + 0.010*min(age,10.0))*gn(vec2f(m.x*6.3,side*5.0),912);
+  let arm = 0.26 + 0.17 * age;
+  let width = 0.075 + 0.040 * age;
+  let z = (offset - arm) / width;
+  let crest = exp(-z*z);
+  let on = ss(-0.30, 0.05, x);
+  let channel = 0.15 + 0.055 * min(age, 8.0);
+  let trough = 0.060 * exp(-age/2.6 - sq(offset/channel));
+  let ridge = 0.050 * exp(-age/7.0) * (0.7 + 0.6*gn(vec2f(m.x*2.7,side),913));
+  let crossSlope = 2.0 * (trough*offset/sq(channel) - ridge*z*crest/width) * on;
+  let turbulence = ss(-0.05,0.35,x) * exp(-age/11.0) * ss(arm+0.75+0.05*age,arm*0.55,y);
+  let eddies = vec2f(gn(m.xy*vec2f(7,8.5)+age*0.105,914),gn(m.xy*vec2f(7.6,8)-age*0.105,915));
+  let bubbles = vec2f(gn(m.xy*vec2f(19,23)+age*0.315,916),gn(m.xy*vec2f(21,20)-age*0.315,917));
+  let slope = (eddies*0.42 + bubbles*0.34*ss(0.07,0.02,foot))*turbulence
+            + vec2f(0,side*crossSlope) + impactRipples(m.xy,age,foot);
+  let T = frameAt(m.x).T.xz;
+  let n = 0.55 + 0.9*gn(m.xy*vec2f(2.3,3.1),918) + 0.5*gn(m.xy*vec2f(7,8),919);
+  let core = exp(-sq(offset/(0.20+0.045*age)) - age/9.0);
+  let old = 0.34*exp(-age/38.0)*ss(arm+0.3,arm*0.4,y);
+  let foam = core*(0.36+0.62*n) + crest*exp(-age/10.0)*(0.20+0.45*n) + old*(0.35+n);
+  return vec3f(-T*slope.x - vec2f(T.y,-T.x)*slope.y, on*clamp(foam,0.0,0.86));
 }
 
 fn foamLight(V: vec3<f32>) -> vec3<f32> {
@@ -126,11 +174,13 @@ fn washFoam(p: vec2f, inland: f32, dist: f32) -> f32 {
   let behind = sw.x - inland;
   let drift = vec2f(0.0, U.tip.w * 0.15);
   let lace = gn(p / 1.3 + drift, 497) + 0.6 * gn(p / 0.41, 498) * ss(60.0, 15.0, dist);
-  let bubbles = ss(0.14, 0.58, lace + gn(p / 0.16 + drift, 499) * 0.6 * ss(40.0, 8.0, dist));
-  let edge = exp(-sq((behind - 0.1) / (0.27 + px))) * (0.36 + 0.64 * bubbles);
-  let carpet = ss(-0.3, 0.8, behind) * exp(-max(inland, 0.0) / 5.5) * bubbles * 0.68;
-  let old = exp(-sq((inland - sw.y + 0.5) / 0.16)) * ss(-0.1, 0.4, gn(p / 2.7, 493)) * 0.35 * (1.0 - px);
-  return max(max(edge, carpet), old);
+  let bubbles = gn(p/0.16 + drift,499) * ss(40.0,8.0,dist);
+  let foam = ss(-0.40,0.48,lace+0.50*bubbles);
+  let edge = exp(-max(behind,0.0)/mix(0.34,0.75,px)) * ss(-0.42,-0.20,behind);
+  let fresh = 0.50*sw.z*exp(-max(behind,0.0)/1.7)*ss(-0.36,0.0,behind);
+  let carpet = ss(-0.3,0.8,behind) * exp(-pow(max(inland,0.0)/5.5,1.5)) * 0.44;
+  let coverage = max(edge*mix(0.45,1.0,sw.z), fresh+carpet);
+  return clamp(coverage * (0.10 + 1.6*foam + 0.42*bubbles),0.0,0.96);
 }
 
 fn seaAt(ro: vec3<f32>, rd: vec3<f32>, t: f32) -> vec3<f32> {
@@ -153,7 +203,7 @@ fn seaAt(ro: vec3<f32>, rd: vec3<f32>, t: f32) -> vec3<f32> {
   slope += vec2<f32>(gn(p / 6.3 + vec2<f32>(w * 0.30, 0.0), 863), gn(p / 6.3 - vec2<f32>(0.0, w * 0.30), 864)) * 0.040 * ss(12.0, 2.0, foot);
   slope += vec2<f32>(gn(p / 1.7 - vec2<f32>(w * 0.5, 0.0), 865), gn(p / 1.7 + vec2<f32>(0.0, w * 0.5), 866)) * 0.032 * ss(3.4, 0.6, foot);
   slope += vec2<f32>(gn(p / 0.45 + w * 0.7, 867), gn(p / 0.45 - w * 0.7, 868)) * 0.022 * ss(0.9, 0.15, foot);
-  let wk = wake(p);
+  let wk = wake(p,foot);
   slope = (slope + vec2f(0.5, -1.0) * swell) * mix(0.25, 1.0, ss(1.0, 20.0, d)) + wk.xy;
   let thin = ss(8.0, 0.0, d);
   let n = normalize(vec3f(slope.x, 1.0, slope.y));
@@ -475,8 +525,8 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
   }
 
   if (wetG > 0.0) {
-    let wk = wake(p) * mix(0.4, 1.0, filmG);
-    foamG = max(foamG, wk.z * filmG);
+    let wk = wake(p,foot) * mix(0.70, 1.0, filmG);
+    foamG = max(foamG, wk.z * mix(0.85, 1.0, filmG));
     let rg = mix(0.055, 0.017, filmG);
     let nw = normalize(vec3<f32>(0.0, 1.0, 0.0) + vec3f(wk.x - g.x * 0.25, 0.0, wk.y - g.y * 0.25)
       + vec3<f32>(gr.x + 0.5 * gn(p / 0.8, 501), 0.0, gr.y + 0.5 * gn(p / 0.8, 502)) * rg * ss(90.0, 15.0, dist));

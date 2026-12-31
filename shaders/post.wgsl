@@ -80,6 +80,17 @@ fn fs_motion(in: VsOut) -> @location(0) vec4<f32> {
   if (q.w > 0.0) {
     vb = (ndc - q.xy / q.w) * vec2<f32>(0.5, -0.5);
   }
+  // In the narrow footprint of the breaking sheet use the same short
+  // exposure as the drops. A full landscape shutter smears the wavelets
+  // and the reflected edge of the jet into a single pale band.
+  if (U.spray.w > 0.0) {
+    let delta = w.xyz / w.w - U.tip.xyz;
+    let along = -dot(delta.xz, U.arrowFwd.xz);
+    let across = abs(dot(delta.xz, vec2f(U.arrowFwd.z, -U.arrowFwd.x)));
+    let wake = ss(-0.35, 0.25, along) * ss(17.0, 9.0, along)
+             * ss(2.1, 0.65, across) * ss(0.85, 0.42, abs(delta.y));
+    vb *= 1.0 - wake * mix(0.85, 0.43, ss(7.0, 30.0, U.lens.w));
+  }
   var va = params.a.xy;
   let lb = length(vb);
   let la = length(va);

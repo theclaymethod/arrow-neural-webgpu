@@ -1,6 +1,6 @@
 # Arrow over Black Sand
 
-A glowing arrow crosses a volcanic beach, banking through a million grains of dust. Two small neural networks control the wake and how sunlight scatters through it. The scene runs entirely in WebGPU. Playback starts on the turn. The full 19-second loop follows the arrow from the dunes across the wet shoreline and out to sea.
+A glowing arrow crosses a volcanic beach, throwing sand and spray into the air. Two small neural networks control the wake and how sunlight scatters through it. The scene runs entirely in WebGPU. Playback starts on the turn. The full 19-second loop follows the arrow from the dunes across the wet shoreline and out to sea.
 
 A remake of [Arrow over Black Sand](https://github.com/arsrelate/arrow-over-black-sand) by **Relate Studio**, with art direction by [@artemhertz](https://x.com/artemhertz). The original scene, camera, procedural landscape and simulation data are used under the [MIT license](LICENSE).
 
@@ -30,9 +30,11 @@ The renderer approximates each gust using its launch, wind and optical depth. It
 
 ## Water and wet sand
 
-A mirrored camera draws the distant coast and the glowing arrow into separate half-resolution HDR textures. The first holds the headlands and sea stacks. The second reuses the chevron, ribbon and thread geometry and samples one in eight live particles for the reflected plume. Near the waterline, the same particle budget produces spray.
+The default 1,048,576 particles include 874,376 sand grains, 170,000 water drops and 4,200 mist particles. The renderer skips sand outside its lifetime. Both neural networks and their packed weights are unchanged.
 
-The surface shader combines those textures with the dusk sky. Wave slopes and the wingtip wake bend the reflections. The returning wash leaves a smoother film over the sand, and the reflection fades at the dry edge.
+At the waterline, two sheets lift off the lower wingtip. Holes spread through the film and leave thin strands between them. Each group of drops inherits the speed of its strand, then follows gravity and size-dependent drag. The faster the arrow travels, the more water breaks directly into mist. The simulation uses the same world clock as the camera take, so the spray holds its shape when paused.
+
+A mirrored camera renders the coast, arrow with dust, and spray into separate half-resolution HDR textures. The main camera and mirror share the simulated drops. The mirror samples 22% of them and the full sheets and mist. The wake bends these reflections and leaves two ridges of foam across the wet sand and sea.
 
 ## Reproduce the checks
 

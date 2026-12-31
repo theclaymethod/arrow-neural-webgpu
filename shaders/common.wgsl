@@ -18,6 +18,7 @@ struct SceneUniforms {
   segA: array<vec4<f32>, 6>,// light segments on the arrow and its trail: start, w = strength per metre
   segB: array<vec4<f32>, 6>,// end
   mirrorVP: mat4x4<f32>,
+  spray: vec4f,             // world shutter interval, mirrored, foot offset, mist count
 };
 
 const PATH_N: u32 = 1024u;
