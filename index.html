@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Arrow over Black Sand</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23ff9e4a' d='M1 14L15 2L10 15L7 9Z'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <canvas id="gpu-canvas" aria-label="Arrow over Black Sand WebGPU scene"></canvas>
+
+    <header class="scene-title" aria-hidden="true">Arrow over Black Sand</header>
+
+    <div id="controls" class="controls" role="toolbar" aria-label="Scene controls">
+      <button id="btn-play" class="ctrl-btn" type="button" aria-pressed="false" title="Play or pause (Space)">
+        Pause
+      </button>
+
+      <span class="divider" aria-hidden="true"></span>
+
+      <div class="seg-group" role="group" aria-label="Camera takes">
+        <button class="seg-btn active" type="button" data-take="1">1</button>
+        <button class="seg-btn" type="button" data-take="2">2</button>
+        <button class="seg-btn" type="button" data-take="3">3</button>
+        <button class="seg-btn" type="button" data-take="4">4</button>
+      </div>
+
+      <span class="divider" aria-hidden="true"></span>
+
+      <div class="seg-group" role="group" aria-label="Air-flow solver">
+        <button id="btn-flow-neural" class="seg-btn active" type="button" data-flow="neural">Neural</button>
+        <button id="btn-flow-analytic" class="seg-btn" type="button" data-flow="analytic">Analytic</button>
+      </div>
+
+      <span class="divider" aria-hidden="true"></span>
+
+      <button id="btn-light" class="seg-btn active" type="button" aria-pressed="true"
+              title="Toggle neural scattering in the dust plume">Neural Light</button>
+
+      <span class="divider" aria-hidden="true"></span>
+
+      <label class="speed-ctrl" for="speed-slider">
+        <span class="speed-label">Speed</span>
+        <input id="speed-slider" type="range" min="0.1" max="1.5" step="0.05" value="1.0" />
+        <span id="speed-value" class="speed-value">1.00×</span>
+      </label>
+    </div>
+
+    <div id="webgpu-fallback" class="fallback" hidden>
+      <div class="fallback-card">
+        <h1>WebGPU required</h1>
+        <p id="fallback-reason">This scene runs exclusively on native WebGPU compute shaders.</p>
+      </div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

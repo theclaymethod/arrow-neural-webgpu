@@ -1,0 +1,166 @@
+{
+  "winner": "film_loop_40x2",
+  "kind": "film_looped",
+  "config": {
+    "hidden": 40,
+    "loops": 2
+  },
+  "n_params": 5083,
+  "trained_on": "air frames of arsrelate/arrow-over-black-sand, in path coordinates",
+  "source_bytes": 158851947,
+  "source_grid": [
+    200,
+    24,
+    192
+  ],
+  "source_frames": 124,
+  "coords": {
+    "side_k": 2.0,
+    "ahead_k": 2.5,
+    "center": [
+      0.0,
+      2.25,
+      -1.0281286239624023
+    ],
+    "half": [
+      2.644120693206787,
+      3.25,
+      2.907992124557495
+    ]
+  },
+  "time_range": [
+    4.470399379730225,
+    13.120267868041992
+  ],
+  "box_org": [
+    -18,
+    -1.600000023841858,
+    -34
+  ],
+  "box_size": [
+    50,
+    6,
+    48
+  ],
+  "vel_scale": 12.0,
+  "train_seconds": 47.33040258300025,
+  "keys": [
+    "win",
+    "bin",
+    "wt",
+    "bt",
+    "wl1",
+    "bl1",
+    "wl2",
+    "bl2",
+    "wo",
+    "bo"
+  ],
+  "offsets": {
+    "win": {
+      "offset": 0,
+      "size": 840,
+      "shape": [
+        40,
+        21
+      ]
+    },
+    "bin": {
+      "offset": 840,
+      "size": 40,
+      "shape": [
+        40
+      ]
+    },
+    "wt": {
+      "offset": 880,
+      "size": 640,
+      "shape": [
+        160,
+        4
+      ]
+    },
+    "bt": {
+      "offset": 1520,
+      "size": 160,
+      "shape": [
+        160
+      ]
+    },
+    "wl1": {
+      "offset": 1680,
+      "size": 1600,
+      "shape": [
+        40,
+        40
+      ]
+    },
+    "bl1": {
+      "offset": 3280,
+      "size": 40,
+      "shape": [
+        40
+      ]
+    },
+    "wl2": {
+      "offset": 3320,
+      "size": 1600,
+      "shape": [
+        40,
+        40
+      ]
+    },
+    "bl2": {
+      "offset": 4920,
+      "size": 40,
+      "shape": [
+        40
+      ]
+    },
+    "wo": {
+      "offset": 4960,
+      "size": 120,
+      "shape": [
+        3,
+        40
+      ]
+    },
+    "bo": {
+      "offset": 5080,
+      "size": 3,
+      "shape": [
+        3
+      ]
+    }
+  },
+  "quantization": "int8_per_layer",
+  "int8_scales": [
+    0.021910363294946864,
+    0.003644666568500789,
+    0.01427202900563638,
+    0.005910363722973921,
+    0.013010762807891124,
+    0.002630933532564659,
+    0.009505872651347964,
+    0.0023164723332472674,
+    0.0012396825110818457,
+    0.00048432428771116604
+  ],
+  "bytes_int8": 5123,
+  "kib_int8": 5.0029296875,
+  "compression_ratio_int8_vs_160mib": 32748.811243412063,
+  "metrics_f32": {
+    "rmse_mps": 0.33289098739624023,
+    "rel_l2": 0.5983331203460693,
+    "cosine_sim": 0.8012503981590271,
+    "peak_mps": 14.044960021972656,
+    "energy_kept": 0.6411991715431213
+  },
+  "metrics_int8": {
+    "rmse_mps": 0.3362243175506592,
+    "rel_l2": 0.604324996471405,
+    "cosine_sim": 0.7967920303344727,
+    "peak_mps": 14.044960021972656,
+    "energy_kept": 0.6493865847587585
+  }
+}
