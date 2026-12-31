@@ -52,6 +52,16 @@ body {
   pointer-events: none;
 }
 
+.loading-status {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
 .controls {
   position: fixed;
   left: 50%;
@@ -229,11 +239,16 @@ body {
 
 @media (max-width: 760px) {
   .controls {
-    width: max-content;
+    width: min(calc(100vw - 20px), 420px);
     flex-wrap: wrap;
     justify-content: center;
     border-radius: 20px;
+    padding: 8px 10px;
     bottom: max(14px, env(safe-area-inset-bottom));
+  }
+  .seg-btn,
+  .ctrl-btn {
+    min-height: 34px;
   }
   .divider { display: none; }
 }

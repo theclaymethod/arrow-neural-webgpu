@@ -194,6 +194,7 @@ function projectPoint(m, p) {
 }
 
 function showFallback(msg) {
+  document.getElementById("loading-status").hidden = true;
   document.getElementById("webgpu-fallback").hidden = false;
   document.getElementById("controls").hidden = true;
   document.querySelector(".scene-title").hidden = true;
@@ -717,10 +718,11 @@ async function init() {
   let targets = null, dirty = true;
 
   function allocateTargets() {
+    if (!canvas.clientWidth || !canvas.clientHeight) return false;
     const dpr = Math.min(devicePixelRatio, 2, device.limits.maxTextureDimension2D / Math.max(canvas.clientWidth, canvas.clientHeight));
     const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
-    if (w === width && h === height) return;
+    if (w === width && h === height) return true;
     dirty = true;
     width = w;
     height = h;
@@ -781,6 +783,7 @@ async function init() {
       }),
       final: postGroup([hdrB, bloom[0]], null, finalParams),
     };
+    return true;
   }
 
   // ---------- scene state ----------
@@ -1159,13 +1162,20 @@ async function init() {
     dirty = true;
     btnPlay.textContent = state.playing ? "Pause" : "Play";
     btnPlay.setAttribute("aria-pressed", String(!state.playing));
-    for (const b of takeBtns) b.classList.toggle("active", !state.freeCam && Number(b.dataset.take) === state.take);
+    for (const b of takeBtns) {
+      const active = !state.freeCam && Number(b.dataset.take) === state.take;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
+    }
     btnNeural.classList.toggle("active", state.flowMode === 0);
+    btnNeural.setAttribute("aria-pressed", String(state.flowMode === 0));
     btnAnalytic.classList.toggle("active", state.flowMode === 1);
+    btnAnalytic.setAttribute("aria-pressed", String(state.flowMode === 1));
     btnLight.classList.toggle("active", state.neuralLight);
     btnLight.setAttribute("aria-pressed", String(state.neuralLight));
     speedSlider.value = String(state.timeScale);
     speedVal.textContent = `${state.timeScale.toFixed(2)}×`;
+    wake();
   }
 
   function setTake(take) {
@@ -1177,7 +1187,10 @@ async function init() {
 
   function enterFreeCam() {
     dirty = true;
-    if (state.freeCam) return;
+    if (state.freeCam) {
+      wake();
+      return;
+    }
     const off = vec3.sub(lastView.eye, lastView.target);
     state.orbitDist = Math.max(vec3.len(off), 0.1);
     state.orbitYaw = Math.atan2(off[0], off[2]);
@@ -1194,21 +1207,44 @@ async function init() {
   btnAnalytic.addEventListener("click", () => { state.flowMode = 1; syncUI(); });
   speedSlider.addEventListener("input", () => { state.timeScale = parseFloat(speedSlider.value); syncUI(); });
 
-  let lastX, lastY;
+  const pointers = new Map();
+  let pinchDist = 0;
+  const pinchSpan = () => {
+    const [a, b] = [...pointers.values()];
+    return Math.hypot(b.x - a.x, b.y - a.y);
+  };
   canvas.onpointerdown = (e) => {
-    if (!e.isPrimary) return;
-    lastX = e.clientX;
-    lastY = e.clientY;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 2) pinchDist = pinchSpan();
   };
   canvas.onpointermove = (e) => {
-    if (!e.isPrimary || !canvas.hasPointerCapture(e.pointerId)) return;
+    const prev = pointers.get(e.pointerId);
+    if (!prev) return;
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    prev.x = e.clientX;
+    prev.y = e.clientY;
     enterFreeCam();
-    state.orbitYaw -= (e.clientX - lastX) * 0.0055;
-    state.orbitPitch = clamp(state.orbitPitch + (e.clientY - lastY) * 0.0045, -0.35, 1.25);
-    lastX = e.clientX;
-    lastY = e.clientY;
+    if (pointers.size === 2) {
+      const span = pinchSpan();
+      if (pinchDist > 0 && span > 0) {
+        state.orbitDist = clamp(state.orbitDist * (pinchDist / span), 2.5, 60.0);
+      }
+      pinchDist = span;
+      return;
+    }
+    state.orbitYaw -= dx * 0.0055;
+    state.orbitPitch = clamp(state.orbitPitch + dy * 0.0045, -0.35, 1.25);
   };
+  const releasePointer = (e) => {
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) pinchDist = 0;
+  };
+  canvas.onpointerup = releasePointer;
+  canvas.onpointercancel = releasePointer;
+  canvas.ondblclick = () => setTake(state.take);
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     enterFreeCam();
@@ -1217,10 +1253,14 @@ async function init() {
 
   const keysHeld = new Set();
   window.addEventListener("keydown", (e) => {
-    if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || (e.code === "Space" && e.target instanceof HTMLButtonElement)) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+    const tag = e.target?.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (e.code === "Space" && tag === "BUTTON") return;
     if (e.code === "Space") { e.preventDefault(); state.playing = !state.playing; syncUI(); }
     if (e.key >= "1" && e.key <= "4") setTake(Number(e.key));
-    if (FLY[e.code]) keysHeld.add(e.code);
+    if (e.key === "r" || e.key === "R") setTake(state.take);
+    if (FLY[e.code]) { keysHeld.add(e.code); wake(); }
   });
   window.addEventListener("blur", () => keysHeld.clear());
   window.addEventListener("keyup", (e) => keysHeld.delete(e.code));
@@ -1241,15 +1281,35 @@ async function init() {
   let lastNow = performance.now();
   let frameCount = 0;
   let fpsSmooth = 60;
+  let rafId = 0;
   const frameTimes = [];
+  const loadingStatus = document.getElementById("loading-status");
+
+  function wake() {
+    if (rafId || state.manualDrive || failed || document.hidden) return;
+    if (!state.playing && !dirty && !keysHeld.size) return;
+    lastNow = performance.now();
+    rafId = requestAnimationFrame(renderFrame);
+  }
+
+  window.addEventListener("resize", () => { dirty = true; wake(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    } else {
+      dirty = true;
+      wake();
+    }
+  });
 
   function renderFrame(now) {
-    if (state.manualDrive || failed) return;
-    if (document.hidden) return requestAnimationFrame(renderFrame);
+    rafId = 0;
+    if (state.manualDrive || failed || document.hidden) return;
+    if (!allocateTargets()) return;
+    if (!state.playing && !dirty && !keysHeld.size) return;
     const rawDt = clamp((now - lastNow) * 0.001, 0.001, 0.05);
     lastNow = now;
-    allocateTargets();
-    if (!state.playing && !dirty && !keysHeld.size) return requestAnimationFrame(renderFrame);
     frameTimes.push(rawDt * 1000);
     if (frameTimes.length > 60) frameTimes.shift();
     fpsSmooth = fpsSmooth * 0.9 + (1 / rawDt) * 0.1;
@@ -1258,9 +1318,10 @@ async function init() {
     if (state.time >= path.duration) state.time %= path.duration;
     if (keysHeld.size) fly(rawDt);
     drawFrame(state.time, SIM_STEP * 2.5);
+    if (frameCount === 0) loadingStatus.hidden = true;
     dirty = false;
     frameCount++;
-    requestAnimationFrame(renderFrame);
+    if (state.playing || dirty || keysHeld.size) rafId = requestAnimationFrame(renderFrame);
   }
 
   async function renderExact(t) {
@@ -1268,6 +1329,7 @@ async function init() {
     state.time = t;
     frameNo = Math.round(t * 30);
     drawFrame(t, SIM_STEP);
+    loadingStatus.hidden = true;
     await device.queue.onSubmittedWorkDone();
   }
 
@@ -1316,7 +1378,6 @@ async function init() {
   };
 
   syncUI();
-  requestAnimationFrame(renderFrame);
 }
 
 init().catch((err) => {
